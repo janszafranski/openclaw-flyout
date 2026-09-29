@@ -17,6 +17,11 @@ rm -f "$HOME/.local/bin/openclaw-ai-bridge.js" \
       "$HOME/.config/systemd/user/openclaw-ai-bridge.service"
 # Leave shortcuts.json in place (user data); remove the deployed panel + icons.
 rm -rf "$HOME/.config/quickshell/openclaw-sidebar"
+# Same rule for the agent registry: remove only the example we installed. Your own
+# agents.json / keys.json, and the other agents' transcripts under
+# ~/.local/state/openclaw-flyout/, are your data — they stay.
+rm -f "$HOME/.config/openclaw-flyout/agents.json.example"
+rmdir "$HOME/.config/openclaw-flyout" 2>/dev/null || true
 rm -f "$HOME/.config/autostart/openclaw-sidebar.desktop"
 command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload || true
 

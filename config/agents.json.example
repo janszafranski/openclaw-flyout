@@ -1,0 +1,58 @@
+{
+  "_readme": [
+    "Agent registry for the OpenClaw flyout — the list behind the bot name at the top of the panel.",
+    "Copy to ~/.config/openclaw-flyout/agents.json. Everything here is OPTIONAL: the bridge ships",
+    "with the full built-in list (OpenClaw, Claude Code, LM Studio, LM Studio Bionic, Jan, Ollama,",
+    "llama.cpp, vLLM, Claude/ChatGPT/Gemini/OpenRouter/Groq/Hugging Face APIs) and works with no",
+    "config file at all. Entries below are merged over the built-ins BY id, so you only name the",
+    "fields you want to change. Restart the bridge or just save the file — it is re-read on change.",
+    "",
+    "Reachability is checked live: local agents must have something listening on their port, hosted",
+    "ones must have a key. Unreachable agents are greyed out in the picker with the reason; hosted",
+    "agents with no key are hidden entirely.",
+    "",
+    "API KEYS DO NOT GO IN THIS FILE. Put them in the environment, or in",
+    "~/.config/openclaw-flyout/keys.json (chmod 600) as {\"openai\": \"sk-...\"} — keyed by agent id or",
+    "by env-var name. They never leave the bridge process; /agents publishes no URLs and no keys.",
+    "",
+    "Fields: id, label, accent (#rrggbb), icon (file in the panel's icons/ dir), kind, enabled,",
+    "default, baseUrl, model ('' = ask the server what's loaded), system (a system prompt),",
+    "params (extra body fields, e.g. temperature), headers, apiKeyEnv, hint (shown when offline),",
+    "terminal + terminalCmd/terminalResumeCmd (the ↗ hand-off), usage (show the claudebar plan strip).",
+    "See DOCUMENTATION.md §11."
+  ],
+
+  "agents": [
+    {
+      "_note": "Pin LM Studio to one model instead of whatever is loaded, and warm it up a bit.",
+      "id": "lmstudio",
+      "model": "qwen2.5-coder-14b-instruct",
+      "params": { "temperature": 0.3 }
+    },
+    {
+      "_note": "Let Claude Code actually change files from the panel, point it at a project, and make it the agent the panel opens on. Read the warning in DOCUMENTATION.md §11 before widening the tools: anything local that can reach the bridge can then drive them.",
+      "id": "claude-code",
+      "allowedTools": "Read,Glob,Grep,Edit,Write,Bash,WebSearch,WebFetch",
+      "permissionMode": "acceptEdits",
+      "cwd": "/home/you/src/your-project",
+      "model": "claude-sonnet-5",
+      "default": true
+    },
+    {
+      "_note": "Bionic and LM Studio share one runtime and one port, so hide the one you don't use.",
+      "id": "bionic",
+      "enabled": false
+    },
+    {
+      "_note": "A brand-new agent: anything OpenAI-compatible works with no code change.",
+      "id": "lan-box",
+      "label": "Workshop rig",
+      "kind": "openai",
+      "accent": "#a6e3a1",
+      "baseUrl": "http://192.168.1.50:1234/v1",
+      "model": "",
+      "system": "You are terse. Answer in at most five lines.",
+      "hint": "Start LM Studio's server on the workshop machine."
+    }
+  ]
+}

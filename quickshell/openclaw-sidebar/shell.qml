@@ -42,7 +42,11 @@ ShellRoot {
     property int  restackCount: 0
     property bool busy: false
     property int  elapsed: 0              // seconds the current turn has been running
-    readonly property string base: "http://127.0.0.1:8787"
+    // Bridge address. The port follows OPENCLAW_BRIDGE_PORT (the same variable the
+    // bridge itself reads), so a second bridge on another port can be driven by a
+    // second panel — which is how this thing gets tested without touching the
+    // running one.
+    readonly property string base: "http://127.0.0.1:" + (Quickshell.env("OPENCLAW_BRIDGE_PORT") || "8787")
     property string currentSession: "agent:main:ai-flyout"   // active chat
     property bool   sessionsOpen: false                       // recent-chats drawer open
     property string activity: ""                              // live tool/thinking status for the in-flight turn
@@ -193,7 +197,10 @@ ShellRoot {
     readonly property color colScallop: "#ff000000"   // solid black, always
     readonly property color colUserBub: "#ff141414"   // near-black so user bubbles stay faintly visible (was navy #cb1e1e2e)
     readonly property color colAsstBub: "#00000000"
-    readonly property color colAccent:  "#cba6f7"     // mauve
+    // The accent follows the ACTIVE AGENT — the bridge hands each one a colour in
+    // /agents — so the panel visibly changes identity when you switch bots. Mauve
+    // is OpenClaw's own, and the fallback until /agents has answered.
+    readonly property color colAccent:  root.agentAccent.length ? root.agentAccent : "#cba6f7"
     readonly property color colText:    "#cdd6f4"
     readonly property color colSubtle:  "#9399b2"
     readonly property color colBorder:  "#ff222222"   // neutral dark grey separators (was navy #2a2a3c)
@@ -201,6 +208,151 @@ ShellRoot {
 
     ListModel { id: chatModel }
     ListModel { id: sessionsModel }
+    ListModel { id: agentsModel }
+
+    // --- which bot am I talking to? -----------------------------------------
+    // The panel still speaks only /v1/chat/completions, /sessions and /history —
+    // it just names an agent. Every base URL, API key and CLI flag stays in the
+    // bridge, and /agents hands back a display-only menu (label, accent, icon,
+    // capabilities, live reachability). So the picker needs no knowledge of
+    // LM Studio, Claude Code or anything else: add an agent to the bridge's
+    // registry and it shows up here.
+    property string currentAgent: "openclaw"
+    property string agentLabel:   "OpenClaw"
+    property string agentAccent:  ""       // "" until /agents answers → colAccent falls back to mauve
+    property bool   agentReady:   true     // false = its endpoint/CLI isn't there right now
+    property string agentReason:  ""       // why not, in the agent's own words
+    property bool   agentTerminal: true    // does ↗ (continue in a terminal) mean anything?
+    property bool   agentUsage:   true     // does the claudebar plan strip describe THIS agent's spend?
+    property string agentTermCmd: ""       // bridge-resolved ↗ command for THIS session
+    property bool   agentsOpen:   false    // picker drawer open?
+
+    // The default chat key for an agent. OpenClaw's is the historical one (a real
+    // gateway session key); every other agent's conversations live in the bridge's
+    // own store under "<agentId>:<name>".
+    function defaultSessionFor(agentId) {
+        return agentId === "openclaw" ? "agent:main:ai-flyout" : agentId + ":main";
+    }
+
+    function loadAgents() {
+        var xhr = new XMLHttpRequest();
+        xhr.open("GET", root.base + "/agents");
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState !== XMLHttpRequest.DONE || xhr.status !== 200) return;
+            try {
+                var d = JSON.parse(xhr.responseText);
+                if (!d.agents || !d.agents.length) return;
+                // Rebuild only when something actually changed: this is polled so
+                // the ready/not-ready dots stay live, and a blind clear()+refill
+                // would fight the open drawer's highlight every few seconds.
+                var changed = (agentsModel.count !== d.agents.length);
+                if (!changed) {
+                    for (var c = 0; c < d.agents.length; c++) {
+                        var cur = agentsModel.get(c);
+                        if (cur.id !== d.agents[c].id || cur.ready !== d.agents[c].ready
+                            || cur.reason !== d.agents[c].reason) { changed = true; break; }
+                    }
+                }
+                if (changed) {
+                    agentsModel.clear();
+                    for (var i = 0; i < d.agents.length; i++) {
+                        var a = d.agents[i];
+                        agentsModel.append({
+                            "id": a.id, "label": a.label, "accent": a.accent, "icon": a.icon || "",
+                            "ready": !!a.ready, "reason": a.reason || "",
+                            "terminal": !!(a.caps && a.caps.terminal),
+                            "usage": !!(a.caps && a.caps.usage)
+                        });
+                    }
+                }
+                // First answer: adopt the persisted agent if the bridge still offers
+                // it (an agent can be disabled in agents.json between runs), else
+                // the bridge's default.
+                if (!root.agentAccent.length) {
+                    var want = stateAdapter.lastAgent && root.hasAgent(stateAdapter.lastAgent)
+                        ? stateAdapter.lastAgent : (d.default || d.agents[0].id);
+                    root.applyAgent(want);
+                    // The restored session belongs to whichever agent was active; a
+                    // mismatched pair (openclaw key + LM Studio agent) would query a
+                    // session that agent has never heard of.
+                    var sess = root.rememberedSession(want);
+                    if (sess !== root.currentSession) {
+                        root.currentSession = sess;
+                        chatModel.clear();
+                    }
+                    root.loadHistory(root.currentSession);
+                    root.loadSessions();
+                } else if (!root.hasAgent(root.currentAgent)) {
+                    // The selected agent was disabled/removed in agents.json while we
+                    // were on it — fall back rather than leaving a dead name up top.
+                    root.switchAgent(d.default || d.agents[0].id);
+                } else {
+                    root.applyAgent(root.currentAgent);   // refresh label/accent/ready
+                }
+            } catch (e) { /* ignore */ }
+        };
+        xhr.send();
+    }
+
+    function hasAgent(id) {
+        for (var i = 0; i < agentsModel.count; i++) if (agentsModel.get(i).id === id) return true;
+        return false;
+    }
+
+    // Copy one agent's display fields onto the header/chrome properties.
+    function applyAgent(id) {
+        for (var i = 0; i < agentsModel.count; i++) {
+            var a = agentsModel.get(i);
+            if (a.id !== id) continue;
+            root.currentAgent  = a.id;
+            root.agentLabel    = a.label;
+            root.agentAccent   = a.accent;
+            root.agentReady    = a.ready;
+            root.agentReason   = a.reason;
+            root.agentTerminal = a.terminal;
+            root.agentUsage    = a.usage;
+            if (!a.usage) root.cbExpanded = false;   // don't leave the detail panel open under a bot it doesn't describe
+            return;
+        }
+    }
+
+    // Per-agent memory of the last chat, so switching bots and switching back
+    // returns you to the conversation you were having with each. Stored as a JSON
+    // string because JsonAdapter holds plain typed properties.
+    function rememberedSession(agentId) {
+        try {
+            var m = JSON.parse(stateAdapter.sessionsJson || "{}");
+            if (m[agentId] && root.isChatKey(m[agentId])) return m[agentId];
+        } catch (e) { /* fall through to the default */ }
+        return root.defaultSessionFor(agentId);
+    }
+    function rememberSession(agentId, key) {
+        var m = {};
+        try { m = JSON.parse(stateAdapter.sessionsJson || "{}") || {}; } catch (e) { m = {}; }
+        m[agentId] = key;
+        stateAdapter.sessionsJson = JSON.stringify(m);
+        stateAdapter.lastAgent = agentId;
+        stateAdapter.lastSession = key;
+        stateFile.writeAdapter();
+    }
+
+    // Switch bots: swap the chrome, land on that agent's remembered chat, and
+    // reload. chatModel MUST be cleared — loadHistory() refuses to shrink the
+    // model (it guards against a lagging store clobbering a streaming turn), so
+    // moving from a long conversation to a shorter one would otherwise leave the
+    // previous bot's transcript on screen under the new bot's name.
+    function switchAgent(id) {
+        root.agentsOpen = false;
+        if (id === root.currentAgent) return;
+        root.applyAgent(id);
+        root.currentSession = root.rememberedSession(id);
+        root.agentTermCmd = "";
+        chatModel.clear();
+        if (typeof list !== "undefined") list.stickToBottom = true;
+        root.rememberSession(id, root.currentSession);
+        root.loadHistory(root.currentSession);
+        root.loadSessions();
+    }
 
     // Persist the last-selected session to DISK so a full relaunch (process death, login,
     // caelestia restart) restores the chat you were on instead of resetting to the
@@ -213,14 +365,22 @@ ShellRoot {
         JsonAdapter {
             id: stateAdapter
             property string lastSession: "agent:main:ai-flyout"
+            property string lastAgent: "openclaw"          // which bot was selected
+            property string sessionsJson: "{}"             // {agentId: lastSessionKey}
         }
         onLoaded: {
+            // Restore the AGENT first: the session key only means something to the
+            // agent that owns it ("lmstudio:main" is nonsense to OpenClaw), so
+            // loading history for a mismatched pair would open the panel blank.
+            // loadAgents() re-validates this against what the bridge actually offers.
+            if (stateAdapter.lastAgent && stateAdapter.lastAgent.length)
+                root.currentAgent = stateAdapter.lastAgent;
             // Only restore a REAL chat session. A cron/run/hook/probe key (which can
             // leak into lastSession) has no visible history → the flyout would open
             // blank on a session you can't even see in the drawer. Fall back to the
-            // default flyout session in that case.
-            var s = stateAdapter.lastSession;
-            if (!s || !s.length || !root.isChatKey(s)) s = "agent:main:ai-flyout";
+            // default session for this agent in that case.
+            var s = root.rememberedSession(root.currentAgent);
+            if (!s || !s.length || !root.isChatKey(s)) s = root.defaultSessionFor(root.currentAgent);
             root.currentSession = s;
             root.loadHistory(root.currentSession);
         }
@@ -371,7 +531,10 @@ ShellRoot {
     }
     Timer {
         id: cbTimer
-        interval: 90000; repeat: true; running: true    // refresh every 90s while open
+        // Refresh every 90s — but only while the selected agent actually spends the
+        // Claude plan. On a local model the strip is hidden, so polling for it would
+        // be a subprocess every 90s for a number nobody can see.
+        interval: 90000; repeat: true; running: root.agentUsage
         triggeredOnStart: true
         onTriggered: { root.cbBuf = ""; cbProc.running = true; }
     }
@@ -410,19 +573,29 @@ ShellRoot {
         }
     }
 
-    // On startup fetch history + recent chats. The bridge (systemd) may not be up
-    // yet at login, so retry a few times until data arrives, then stop.
+    // On startup fetch the agent list, history + recent chats. The bridge (systemd)
+    // may not be up yet at login, so retry a few times until data arrives, then stop.
     property int bootTries: 0
     Timer {
         id: bootTimer
         interval: 1200; repeat: true; running: true
         onTriggered: {
             root.bootTries += 1;
+            root.loadAgents();     // also fixes up the restored agent/session pair
             root.loadHistory(root.currentSession);
             root.loadSessions();
-            if (sessionsModel.count > 0 || chatModel.count > 0 || root.bootTries >= 6)
+            if (agentsModel.count > 0 || root.bootTries >= 6)
                 bootTimer.running = false;
         }
+    }
+
+    // Keep the picker's reachability honest while the panel is open: LM Studio gets
+    // started and stopped, Ollama comes and goes. Cheap (one loopback connect per
+    // local agent) and only polled while visible, so a greyed-out row un-greys
+    // itself within ~15s of you starting the server.
+    Timer {
+        interval: 15000; repeat: true; running: root.shown
+        onTriggered: root.loadAgents()
     }
 
     // LIVE POLL while the panel is open. The gateway writes a turn to SQLite only
@@ -473,10 +646,19 @@ ShellRoot {
         function lock(): void {
             root.shown = true;
             root.pinned = true;
+            // The ↗ hand-off script is OpenClaw's, so returning from it means we are
+            // back on OpenClaw's canonical session — switch the agent too, or the
+            // panel would query that key against whichever bot was selected.
+            if (root.currentAgent !== "openclaw") root.switchAgent("openclaw");
             root.currentSession = "agent:main:ai-flyout";
             root.reloadSoon();   // burst-reload: the terminal's last turn may still be flushing to SQLite
         }
         function widen(): void  { root.panelWidth = (root.panelWidth >= 620 ? 480 : 620) }
+        // Switch bots from a keybind or a script:
+        //   qs -c openclaw-sidebar ipc call sidebar agent lmstudio
+        function agent(id: string): void { if (root.hasAgent(id)) root.switchAgent(id); else root.loadAgents() }
+        // Toggle the agent picker drawer.
+        function agents(): void { root.agentsOpen = !root.agentsOpen; if (root.agentsOpen) { root.sessionsOpen = false; root.loadAgents() } }
         function clear(): void  { chatModel.clear() }
         function reload(): void { root.loadHistory(root.currentSession); root.loadSessions() }  // re-sync after CLI edits
     }
@@ -497,7 +679,7 @@ ShellRoot {
 
     function loadSessions() {
         var xhr = new XMLHttpRequest();
-        xhr.open("GET", root.base + "/sessions");
+        xhr.open("GET", root.base + "/sessions?agent=" + encodeURIComponent(root.currentAgent));
         xhr.onreadystatechange = function() {
             if (xhr.readyState !== XMLHttpRequest.DONE || xhr.status !== 200) return;
             try {
@@ -519,11 +701,16 @@ ShellRoot {
 
     function loadHistory(key) {
         var xhr = new XMLHttpRequest();
-        xhr.open("GET", root.base + "/history?session=" + encodeURIComponent(key));
+        xhr.open("GET", root.base + "/history?session=" + encodeURIComponent(key)
+                        + "&agent=" + encodeURIComponent(root.currentAgent));
         xhr.onreadystatechange = function() {
             if (xhr.readyState !== XMLHttpRequest.DONE || xhr.status !== 200) return;
             try {
                 var d = JSON.parse(xhr.responseText);
+                // The ↗ hand-off command for THIS chat, resolved by the bridge (for
+                // Claude Code it carries the CLI session id, so the terminal picks up
+                // the same conversation). Empty for agents with nothing to hand off to.
+                root.agentTermCmd = d.terminalCmd || "";
                 // Build the list first, then diff against what's already shown —
                 // only rebuild the model if it actually changed. The live poll
                 // fires loadHistory every few seconds; without this diff every
@@ -596,22 +783,32 @@ ShellRoot {
     function switchSession(key) {
         root.currentSession = key;
         root.sessionsOpen = false;
+        // CLEAR FIRST. loadHistory() deliberately refuses to shrink the model (that
+        // guard stops a lagging store from wiping a streaming turn), so switching to
+        // a chat with FEWER messages than the one on screen used to be a silent
+        // no-op: the header moved, the transcript didn't. Clearing makes the new
+        // transcript a growth from 0, which the guard allows.
+        chatModel.clear();
+        root.agentTermCmd = "";
         // A deliberate switch should land on the newest message.
         if (typeof list !== "undefined") list.stickToBottom = true;
         root.loadHistory(key);
         // Only persist real chat keys — never a cron/probe key that would reopen blank.
-        if (root.isChatKey(key)) {
-            stateAdapter.lastSession = key;   // persist so a relaunch reopens THIS chat
-            stateFile.writeAdapter();
-        }
+        if (root.isChatKey(key)) root.rememberSession(root.currentAgent, key);
     }
 
     function newChat() {
-        root.currentSession = "agent:main:flyout-" + Date.now();
+        // Namespaced per agent: the bridge routes "<agentId>:flyout-<ts>" into that
+        // agent's own store, while OpenClaw keeps its historical key shape (which the
+        // bridge pins back to the shared default session — see the bridge's
+        // continuity pin).
+        root.currentSession = root.currentAgent === "openclaw"
+            ? "agent:main:flyout-" + Date.now()
+            : root.currentAgent + ":flyout-" + Date.now();
         chatModel.clear();
+        root.agentTermCmd = "";
         root.sessionsOpen = false;
-        stateAdapter.lastSession = root.currentSession;
-        stateFile.writeAdapter();
+        root.rememberSession(root.currentAgent, root.currentSession);
     }
 
     // ---- send queue (input never blocks; sends run sequentially) -----------
@@ -649,7 +846,8 @@ ShellRoot {
         root.activity = "";
 
         var payload = JSON.stringify({
-            "model": "openclaw",
+            "model": root.currentAgent,     // OpenAI-standard field, so generic clients work too
+            "agent": root.currentAgent,     // which bot answers; the bridge owns the how
             "session": root.currentSession,
             "messages": [{ "role": "user", "content": t }],
             "stream": true
@@ -794,7 +992,10 @@ ShellRoot {
                         // recent chats toggle
                         ToolButton {
                             text: "☰"
-                            onClicked: { root.sessionsOpen = !root.sessionsOpen; if (root.sessionsOpen) root.loadSessions(); }
+                            onClicked: {
+                                root.sessionsOpen = !root.sessionsOpen;
+                                if (root.sessionsOpen) { root.agentsOpen = false; root.loadSessions(); }
+                            }
                             ToolTip.text: "Recent chats"; ToolTip.visible: hovered
                             contentItem: Label { text: parent.text; color: root.sessionsOpen ? root.colAccent : root.colSubtle; font.pixelSize: 16; horizontalAlignment: Text.AlignHCenter }
                             background: Rectangle { color: parent.hovered ? root.colBorder : "transparent"; radius: 6 }
@@ -810,13 +1011,47 @@ ShellRoot {
                             contentItem: Label { text: parent.text; color: root.colSubtle; font.pixelSize: 15; horizontalAlignment: Text.AlignHCenter }
                             background: Rectangle { color: parent.hovered ? root.colBorder : "transparent"; radius: 6 }
                         }
-                        Rectangle { width: 8; height: 8; radius: 4; color: root.colAccent }
-                        Label {
-                            text: "OpenClaw"
-                            color: root.colText
-                            font.pixelSize: 15
-                            font.bold: true
+                        // ---------- the agent picker: the name at the top IS the control ----------
+                        // Click the bot's name to switch bots. The dot carries the active
+                        // agent's accent, and goes hollow when the bridge reports that
+                        // agent isn't reachable right now (server not started, no key).
+                        Item {
                             Layout.fillWidth: true
+                            implicitHeight: 28
+                            RowLayout {
+                                anchors.fill: parent
+                                spacing: 6
+                                Rectangle {
+                                    Layout.alignment: Qt.AlignVCenter
+                                    width: 8; height: 8; radius: 4
+                                    color: root.agentReady ? root.colAccent : "transparent"
+                                    border.color: root.colAccent
+                                    border.width: root.agentReady ? 0 : 1
+                                }
+                                Label {
+                                    text: root.agentLabel
+                                    color: root.colText
+                                    font.pixelSize: 15
+                                    font.bold: true
+                                }
+                                Label {
+                                    text: root.agentsOpen ? "⌃" : "⌄"
+                                    color: root.colSubtle
+                                    font.pixelSize: 11
+                                }
+                                Item { Layout.fillWidth: true }
+                            }
+                            MouseArea {
+                                id: agentPickMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                onClicked: {
+                                    root.agentsOpen = !root.agentsOpen;
+                                    if (root.agentsOpen) { root.sessionsOpen = false; root.loadAgents(); }
+                                }
+                            }
+                            ToolTip.text: root.agentReady ? "Switch agent" : root.agentReason
+                            ToolTip.visible: agentPickMouse.containsMouse
                         }
                         Label {
                             visible: root.busy
@@ -846,9 +1081,23 @@ ShellRoot {
                         // ❯ (U+276F) matches the ❮ collapse chevron; pixelSize 13 keeps them the same visual size.
                         ToolButton {
                             text: "❯"
+                            // Only shown for agents that HAVE a CLI to hand off to
+                            // (caps.terminal from /agents) — for a bare HTTP endpoint like
+                            // LM Studio there is nothing to continue in.
+                            visible: root.agentTerminal
                             onClicked: {
-                                Quickshell.execDetached(["alacritty", "--title", "OpenClaw", "-e",
-                                                         (Quickshell.env("HOME") || "") + "/.local/bin/openclaw-cli-chat.sh"]);
+                                if (root.currentAgent === "openclaw") {
+                                    Quickshell.execDetached(["alacritty", "--title", "OpenClaw", "-e",
+                                                             (Quickshell.env("HOME") || "") + "/.local/bin/openclaw-cli-chat.sh"]);
+                                } else if (root.agentTermCmd.length) {
+                                    // Command comes from the bridge's agent registry (your own
+                                    // agents.json), already carrying this chat's session id —
+                                    // same trust level as the launcher's shortcuts.json.
+                                    Quickshell.execDetached(["alacritty", "--title", root.agentLabel,
+                                                             "-e", "sh", "-lc", root.agentTermCmd]);
+                                } else {
+                                    return;   // nothing resolved yet (no turn in this chat)
+                                }
                                 root.shown = false;
                             }
                             ToolTip.text: "Continue in terminal (CLI)"; ToolTip.visible: hovered
@@ -869,6 +1118,92 @@ ShellRoot {
                 // against the black header the grey #222 line read as "a light grey line
                 // at the top". Keep the 1px so layout height is unchanged, just invisible.
                 Rectangle { Layout.fillWidth: true; height: 1; color: root.colScallop }
+
+                // ---------- agent drawer (which bot answers) ----------
+                // Populated entirely from /agents, so this list has no hardcoded
+                // knowledge of any bot: add one to the bridge's registry and a row
+                // appears here, greyed out with a reason until it's reachable.
+                Rectangle {
+                    Layout.fillWidth: true
+                    visible: root.agentsOpen
+                    color: root.colHeader
+                    Layout.preferredHeight: root.agentsOpen ? Math.min(agentsList.contentHeight + 40, 320) : 0
+                    ColumnLayout {
+                        anchors.fill: parent
+                        anchors.margins: 8
+                        spacing: 6
+                        Label { text: "Agent"; color: root.colSubtle; font.pixelSize: 12; font.bold: true }
+                        ListView {
+                            id: agentsList
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            clip: true
+                            model: agentsModel
+                            spacing: 2
+                            boundsBehavior: Flickable.StopAtBounds
+                            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                            delegate: Rectangle {
+                                width: ListView.view ? ListView.view.width : 0
+                                implicitHeight: (!model.ready && model.reason.length > 0) ? 44 : 32
+                                radius: 8
+                                color: model.id === root.currentAgent ? root.colBorder
+                                       : (agentMouse.containsMouse ? "#1affffff" : "transparent")
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 10
+                                    anchors.rightMargin: 10
+                                    spacing: 8
+                                    Rectangle {
+                                        Layout.alignment: Qt.AlignVCenter
+                                        width: 8; height: 8; radius: 4
+                                        color: model.ready ? model.accent : "transparent"
+                                        border.color: model.accent
+                                        border.width: model.ready ? 0 : 1
+                                    }
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 0
+                                        Label {
+                                            text: model.label
+                                            color: model.id === root.currentAgent ? model.accent
+                                                   : (model.ready ? root.colText : root.colSubtle)
+                                            font.pixelSize: 13
+                                            elide: Text.ElideRight
+                                            Layout.fillWidth: true
+                                        }
+                                        // Why it can't answer, in the bridge's words ("nothing is
+                                        // listening on 127.0.0.1:1234. Start the server: …").
+                                        Label {
+                                            visible: !model.ready && model.reason.length > 0
+                                            text: model.reason
+                                            color: root.colSubtle
+                                            font.pixelSize: 10
+                                            elide: Text.ElideRight
+                                            maximumLineCount: 1
+                                            Layout.fillWidth: true
+                                        }
+                                    }
+                                    Label {
+                                        visible: model.id === root.currentAgent
+                                        text: "✓"
+                                        color: model.accent
+                                        font.pixelSize: 12
+                                    }
+                                }
+                                MouseArea {
+                                    id: agentMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    // An unreachable agent stays selectable on purpose: pick it,
+                                    // start its server, and the dot fills in on the next poll with
+                                    // your conversation already loaded.
+                                    onClicked: root.switchAgent(model.id)
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle { Layout.fillWidth: true; height: 1; color: root.colBorder; visible: root.agentsOpen }
 
                 // ---------- recent-chats drawer ----------
                 Rectangle {
@@ -1018,8 +1353,8 @@ ShellRoot {
                 // extra_usage (spend / balance) block when the API reports it.
                 Rectangle {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: root.cbExpanded ? (cbDetailCol.implicitHeight + 12) : 0
-                    visible: root.cbExpanded && root.cbErr.length === 0
+                    Layout.preferredHeight: (root.cbExpanded && root.agentUsage) ? (cbDetailCol.implicitHeight + 12) : 0
+                    visible: root.cbExpanded && root.agentUsage && root.cbErr.length === 0
                     clip: true
                     color: root.colHeader
                     ColumnLayout {
@@ -1104,9 +1439,11 @@ ShellRoot {
                 // Glanceable Claude plan usage: session (5h) + weekly (7d), each a
                 // mini bar coloured along the CLI's own gauge ramp. Hidden until first
                 // successful poll. Click to expand the full breakdown.
+                // Only for agents that spend the Claude plan (caps.usage) — under a
+                // local model this strip would report a budget that agent never touches.
                 Rectangle {
                     Layout.fillWidth: true
-                    visible: root.cbSession >= 0 || root.cbErr.length > 0
+                    visible: root.agentUsage && (root.cbSession >= 0 || root.cbErr.length > 0)
                     color: root.colHeader
                     implicitHeight: 28
                     RowLayout {
@@ -1292,7 +1629,7 @@ ShellRoot {
                                 anchors.margins: 6
                                 TextArea {
                                     id: input
-                                    placeholderText: "Message OpenClaw…"
+                                    placeholderText: "Message " + root.agentLabel + "…"
                                     placeholderTextColor: root.colSubtle
                                     color: root.colText
                                     font.pixelSize: 14

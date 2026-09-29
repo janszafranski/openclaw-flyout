@@ -5,13 +5,23 @@
  * A tiny OpenAI-compatible HTTP service on 127.0.0.1 that lets the Quickshell
  * side panel (and any generic OpenAI client) talk to a local OpenClaw agent.
  *
+ * It is also the flyout's AGENT REGISTRY: the same three endpoints serve every
+ * bot the panel can talk to (OpenClaw, Claude Code, LM Studio, LM Studio Bionic,
+ * Jan, Ollama, llama.cpp, vLLM, and the hosted APIs) by taking an `agent` id.
+ * All endpoint/key/CLI knowledge stays here — see "agent registry" below.
+ *
  * Endpoints (127.0.0.1):
- *   POST /v1/chat/completions  OpenAI-compatible. Streams the agent's reply as
- *                              SSE deltas. Body may include "session": "<key>"
- *                              to target a session (default OPENCLAW_BRIDGE_SESSION).
- *   GET  /sessions             Recent real chats, newest first (for the drawer).
- *   GET  /history?session=<k>  Normalized, already-cleaned transcript for one session.
- *   GET  /v1/models            OpenAI model list (single synthetic model).
+ *   POST /v1/chat/completions  OpenAI-compatible. Streams the chosen agent's reply
+ *                              as SSE deltas. Body may include "session": "<key>"
+ *                              to target a session (default OPENCLAW_BRIDGE_SESSION)
+ *                              and "agent": "<id>" to choose the bot (default
+ *                              openclaw; the standard "model" field works too).
+ *   GET  /agents               The picker's menu: label, accent, capabilities and
+ *                              live reachability per agent. Never any keys/URLs.
+ *   GET  /sessions?agent=<id>  Recent real chats, newest first (for the drawer).
+ *   GET  /history?session=<k>&agent=<id>
+ *                              Normalized, already-cleaned transcript for one session.
+ *   GET  /v1/models            OpenAI model list (one synthetic model per agent).
  *
  * Streaming: token-by-token via the supported ACP bridge (`openclaw acp`), with
  * an automatic fallback to the one-shot `openclaw agent` path if ACP yields nothing.
@@ -21,11 +31,33 @@
 'use strict';
 
 const http = require('http');
+const https = require('https');
+const fs = require('fs');
+const { randomUUID } = require('crypto');
 const { execFile, execFileSync, spawn } = require('child_process');
 const net = require('net');
 
 const HOST = '127.0.0.1';
+const HOME = process.env.HOME || '/root';
+const XDG_CONFIG = process.env.XDG_CONFIG_HOME || `${HOME}/.config`;
+const XDG_STATE = process.env.XDG_STATE_HOME || `${HOME}/.local/state`;
 const PORT = parseInt(process.env.OPENCLAW_BRIDGE_PORT || '8787', 10);
+
+// Loopback-only guard. This bridge runs unauthenticated agent turns with tool
+// permissions auto-approved, so the only thing between a web page and shell
+// access on this machine is that a browser must not be able to reach it.
+// `Access-Control-Allow-Origin: *` used to hand that away: a POST to
+// /v1/chat/completions with the default `text/plain` content type is a CORS
+// *simple* request, so no preflight is sent, any page you visited could start a
+// turn, and ACAO let it read the streamed reply back. Two rules close it, and
+// no CORS header is sent anywhere any more:
+//   - a request carrying `Origin` is browser-initiated -> refuse it;
+//   - `Host` must name this loopback listener -> blocks DNS rebinding, where a
+//     hostile name resolves to 127.0.0.1 for clients CORS never covered.
+// The real client is curl/XMLHttpRequest from the QML panel: no `Origin`, and a
+// literal `127.0.0.1:<port>` Host. It is unaffected. A browser client would
+// need a shared bearer token (OPENCLAW_BRIDGE_TOKEN), not CORS.
+const ALLOWED_HOSTS = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`, `[::1]:${PORT}`]);
 const DEFAULT_SESSION = process.env.OPENCLAW_BRIDGE_SESSION || 'agent:main:ai-flyout';
 const AGENT_TIMEOUT = process.env.OPENCLAW_BRIDGE_TIMEOUT || '600';
 const MODEL_ID = 'openclaw';
@@ -421,46 +453,1023 @@ function isChatSession(key) {
   return true;
 }
 
+// ---- agent registry --------------------------------------------------------
+// Which bots the header picker offers, and how each one is actually reached.
+//
+// The panel deliberately learns NOTHING new here. It still speaks only
+// /v1/chat/completions, /sessions and /history — it just passes an `agent` id
+// along, and reads a display-only description of each agent from /agents (label,
+// accent, capabilities, reachability). Every base URL, API key, CLI flag and
+// streaming quirk lives in this file, which is why adding a bot is a registry
+// entry plus, at most, one adapter. API keys never cross the process boundary.
+//
+// Kinds (one adapter each):
+//   openclaw    the local OpenClaw agent — ACP streaming + the SQLite transcript
+//               store. The original path, unchanged.
+//   openai      anything speaking OpenAI-compatible /v1/chat/completions:
+//               LM Studio, LM Studio Bionic, Jan, Ollama, llama.cpp, vLLM, and
+//               the hosted ones (OpenAI, Gemini's compat endpoint, OpenRouter,
+//               Groq, the Hugging Face router).
+//   anthropic   the Anthropic Messages API — different SSE shape, x-api-key.
+//   claude-cli  Claude Code on THIS machine, driven headless through
+//               `claude -p --output-format stream-json`. Real tools, real
+//               resumable sessions, and no API key: it uses your existing login.
+//
+// Only OpenClaw has a transcript database of its own. For every other agent the
+// bridge keeps the conversation in a small JSONL store (`chatStore` below) and
+// serves it through the SAME /sessions + /history endpoints — that is what makes
+// the drawer, the live poll, "✚ New chat" and session switching behave
+// identically no matter which bot is selected.
+//
+// User overrides live in agents.json (see config/agents.json.example): entries
+// are merged by `id`, so you can retune one field, disable a built-in with
+// `"enabled": false`, or add a brand-new agent. Nothing here requires that file
+// to exist.
+const AGENTS_FILE = process.env.OPENCLAW_FLYOUT_AGENTS || `${XDG_CONFIG}/openclaw-flyout/agents.json`;
+const KEYS_FILE = process.env.OPENCLAW_FLYOUT_KEYS || `${XDG_CONFIG}/openclaw-flyout/keys.json`;
+const CHAT_STORE = process.env.OPENCLAW_FLYOUT_STORE || `${XDG_STATE}/openclaw-flyout/chats`;
+// How much of a stored conversation to replay to a stateless HTTP agent. Local
+// models have small context windows and every turn re-sends the whole tail, so
+// this is a cost/coherence knob, not a limit on what we keep (the store is full).
+const CONTEXT_MESSAGES = parseInt(process.env.OPENCLAW_FLYOUT_CONTEXT || '40', 10);
+
+const BUILTIN_AGENTS = [
+  {
+    id: 'openclaw',
+    label: 'OpenClaw',
+    kind: 'openclaw',
+    accent: '#cba6f7', // mauve — the flyout's original accent
+    icon: '',
+    default: true,
+    // ↗ hand-off: only OpenClaw has a TUI that can adopt the same session.
+    terminal: true,
+    // The claudebar strip at the bottom reports the CLAUDE plan's quota. It is
+    // meaningful only for agents that spend it — OpenClaw's main agent and Claude
+    // Code. Showing "session 41%" under a local llama would be a lie about a
+    // budget that model does not touch.
+    usage: true,
+  },
+  {
+    // "yourself" — Claude Code, headless, on this machine. No API key: the CLI
+    // reuses the login you already have. Tools are restricted to read-only by
+    // default because ANY local process can POST a turn to this bridge; widen
+    // via agents.json if you want the panel to be able to edit files.
+    id: 'claude-code',
+    label: 'Claude Code',
+    kind: 'claude-cli',
+    accent: '#d97757',
+    icon: 'claude.svg',
+    bin: 'claude',
+    model: '', // '' = whatever the CLI's own default is
+    permissionMode: 'default',
+    allowedTools: 'Read,Glob,Grep,WebSearch,WebFetch',
+    extraArgs: [],
+    cwd: '', // '' = $HOME
+    terminal: true,
+    usage: true, // same Claude subscription claudebar reads
+
+    // ↗ "continue in a terminal". The resume form is used once this chat has a CLI
+    // session, so the terminal picks up the very same conversation.
+    terminalCmd: 'claude',
+    terminalResumeCmd: 'claude --resume {cliSession}',
+  },
+  {
+    id: 'lmstudio',
+    label: 'LM Studio',
+    kind: 'openai',
+    accent: '#89b4fa',
+    icon: '',
+    baseUrl: 'http://127.0.0.1:1234/v1',
+    model: '', // '' = ask /v1/models and use whatever is loaded
+    hint: 'Start the server: `lms server start` (or the Developer tab).',
+  },
+  {
+    // Bionic is a SEPARATE app from LM Studio that shares the same inference
+    // runtime, so the two cannot run at once and both land on port 1234. It is
+    // listed separately because it is a different bot to talk to; whichever of
+    // the two is running is the one that answers. Bionic publishes no documented
+    // local API of its own, so this entry assumes the LM Studio server port —
+    // retune `baseUrl` in agents.json if yours differs.
+    id: 'bionic',
+    label: 'LM Studio Bionic',
+    kind: 'openai',
+    accent: '#74c7ec',
+    icon: '',
+    baseUrl: 'http://127.0.0.1:1234/v1',
+    model: '',
+    hint: 'Bionic and LM Studio share one runtime — only one can serve port 1234.',
+  },
+  {
+    id: 'jan',
+    label: 'Jan',
+    kind: 'openai',
+    accent: '#a6e3a1',
+    icon: 'jan.png',
+    baseUrl: 'http://127.0.0.1:1337/v1',
+    model: '',
+    hint: 'Enable Jan → Settings → Local API Server.',
+  },
+  {
+    id: 'ollama',
+    label: 'Ollama',
+    kind: 'openai',
+    accent: '#f9e2af',
+    icon: '',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    model: '',
+    hint: 'Runs as a service: `ollama serve`.',
+  },
+  {
+    id: 'llamacpp',
+    label: 'llama.cpp',
+    kind: 'openai',
+    accent: '#fab387',
+    icon: '',
+    baseUrl: 'http://127.0.0.1:8080/v1',
+    model: '',
+    hint: 'Start with `llama-server -m <model.gguf>`.',
+  },
+  {
+    id: 'vllm',
+    label: 'vLLM',
+    kind: 'openai',
+    accent: '#94e2d5',
+    icon: '',
+    baseUrl: 'http://127.0.0.1:8000/v1',
+    model: '',
+    hint: 'Start with `vllm serve <model>`.',
+  },
+  // ---- hosted APIs. Each needs a key, and stays hidden from the picker until
+  // one is present (env var, or keys.json). See `apiKeyFor`.
+  {
+    id: 'anthropic',
+    label: 'Claude (API)',
+    kind: 'anthropic',
+    accent: '#f38ba8',
+    icon: 'claude.svg',
+    baseUrl: 'https://api.anthropic.com/v1',
+    model: 'claude-sonnet-5',
+    maxTokens: 8192,
+    apiKeyEnv: 'ANTHROPIC_API_KEY',
+  },
+  {
+    id: 'openai',
+    label: 'ChatGPT (API)',
+    kind: 'openai',
+    accent: '#74c7ec',
+    icon: 'openai.svg',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-5',
+    apiKeyEnv: 'OPENAI_API_KEY',
+  },
+  {
+    id: 'gemini',
+    label: 'Gemini',
+    kind: 'openai',
+    accent: '#89b4fa',
+    icon: 'gemini.svg',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    model: 'gemini-2.5-pro',
+    apiKeyEnv: 'GEMINI_API_KEY',
+  },
+  {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    kind: 'openai',
+    accent: '#b4befe',
+    icon: '',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    model: 'anthropic/claude-sonnet-5',
+    apiKeyEnv: 'OPENROUTER_API_KEY',
+  },
+  {
+    id: 'groq',
+    label: 'Groq',
+    kind: 'openai',
+    accent: '#f5c2e7',
+    icon: '',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    model: 'llama-3.3-70b-versatile',
+    apiKeyEnv: 'GROQ_API_KEY',
+  },
+  {
+    id: 'huggingface',
+    label: 'Hugging Face',
+    kind: 'openai',
+    accent: '#fab387',
+    icon: 'huggingface.svg',
+    baseUrl: 'https://router.huggingface.co/v1',
+    model: 'meta-llama/Llama-3.3-70B-Instruct',
+    apiKeyEnv: 'HF_TOKEN',
+  },
+];
+
+function readJsonFile(p) {
+  try {
+    return JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch (e) {
+    if (e && e.code !== 'ENOENT') console.error(`[bridge] ignoring unreadable ${p}: ${firstLine(e)}`);
+    return null;
+  }
+}
+
+// Merge agents.json over the built-ins (by id) and re-read when the file changes.
+// mtime-gated so /agents can be polled by the panel without a syscall storm.
+let agentsCache = { mtime: -1, list: null };
+function agents() {
+  let mtime = 0;
+  try { mtime = fs.statSync(AGENTS_FILE).mtimeMs; } catch (_) { mtime = 0; }
+  if (agentsCache.list && agentsCache.mtime === mtime) return agentsCache.list;
+  const merged = BUILTIN_AGENTS.map(a => ({ ...a }));
+  const cfg = mtime ? readJsonFile(AGENTS_FILE) : null;
+  const overrides = cfg && Array.isArray(cfg.agents) ? cfg.agents : [];
+  for (const o of overrides) {
+    if (!o || typeof o.id !== 'string') continue;
+    const i = merged.findIndex(a => a.id === o.id);
+    if (i >= 0) merged[i] = { ...merged[i], ...o };
+    else merged.push({ ...o });
+  }
+  const list = merged.filter(a => a.enabled !== false && a.id && a.kind);
+  // `default: true` in the config moves the picker's default; last one wins.
+  agentsCache = { mtime, list };
+  return list;
+}
+
+function defaultAgent() {
+  const list = agents();
+  return list.filter(a => a.default).pop() || list[0];
+}
+
+// Resolve an id from the panel. Also accepts the OpenAI `model` field, so a
+// generic client can pick a bot with `{"model": "lmstudio"}`.
+function resolveAgent(id) {
+  if (!id || typeof id !== 'string') return defaultAgent();
+  return agents().find(a => a.id === id) || defaultAgent();
+}
+
+// Key lookup order: explicit env var, then keys.json (keyed by agent id OR by
+// the env var name). Kept out of agents.json so that file stays shareable.
+function apiKeyFor(a) {
+  if (a.apiKey) return a.apiKey; // escape hatch; not recommended
+  if (a.apiKeyEnv && process.env[a.apiKeyEnv]) return process.env[a.apiKeyEnv];
+  const keys = readJsonFile(KEYS_FILE) || {};
+  return keys[a.id] || (a.apiKeyEnv ? keys[a.apiKeyEnv] : '') || '';
+}
+
+// Is this agent's endpoint on the loopback interface? Decides whether "ready"
+// means "a port is open" or "a key is configured".
+function localEndpoint(a) {
+  if (!a.baseUrl) return null;
+  try {
+    const u = new URL(a.baseUrl);
+    if (!/^(127\.0\.0\.1|localhost|\[?::1\]?|0\.0\.0\.0)$/.test(u.hostname)) return null;
+    return {
+      host: u.hostname.replace(/^\[|\]$/g, '') === 'localhost' ? '127.0.0.1' : u.hostname.replace(/^\[|\]$/g, ''),
+      port: parseInt(u.port || (u.protocol === 'https:' ? '443' : '80'), 10),
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+const binCache = new Map();
+function binExists(bin) {
+  if (!bin) return false;
+  if (binCache.has(bin)) return binCache.get(bin);
+  let ok = false;
+  if (bin.includes('/')) {
+    try { fs.accessSync(bin, fs.constants.X_OK); ok = true; } catch (_) { ok = false; }
+  } else {
+    for (const dir of (process.env.PATH || '').split(':')) {
+      if (!dir) continue;
+      try { fs.accessSync(`${dir}/${bin}`, fs.constants.X_OK); ok = true; break; } catch (_) {}
+    }
+  }
+  binCache.set(bin, ok);
+  return ok;
+}
+
+// Can this agent answer right now? The picker greys out the ones that can't and
+// shows `reason`, so "nothing happens when I send" is never the failure mode.
+async function agentStatus(a) {
+  if (a.kind === 'openclaw')
+    return binExists('openclaw')
+      ? { ready: true, reason: '' }
+      : { ready: false, reason: "the 'openclaw' CLI is not on PATH" };
+  if (a.kind === 'claude-cli') {
+    const bin = a.bin || 'claude';
+    return binExists(bin) ? { ready: true, reason: '' } : { ready: false, reason: `'${bin}' is not on PATH` };
+  }
+  const local = localEndpoint(a);
+  if (local) {
+    const up = await portOpen(local.host, local.port, 300);
+    return up
+      ? { ready: true, reason: '' }
+      : { ready: false, reason: `nothing is listening on ${local.host}:${local.port}${a.hint ? '. ' + a.hint : ''}` };
+  }
+  if (!apiKeyFor(a))
+    return {
+      ready: false,
+      reason: `no API key — set ${a.apiKeyEnv || 'a key'} in the environment, or add it to ${KEYS_FILE}`,
+    };
+  return { ready: true, reason: '' };
+}
+
+// Panel-safe projection: no base URLs, no keys, no CLI flags.
+async function agentsPublic() {
+  const list = agents();
+  const out = [];
+  for (const a of list) {
+    const st = await agentStatus(a);
+    // A hosted agent with no key isn't "broken", it's unconfigured — hide it
+    // rather than filling the picker with rows the user can't use.
+    if (!st.ready && !localEndpoint(a) && a.kind !== 'openclaw' && a.kind !== 'claude-cli' && !apiKeyFor(a))
+      continue;
+    out.push({
+      id: a.id,
+      label: a.label || a.id,
+      accent: a.accent || '#cba6f7',
+      icon: a.icon || '',
+      default: !!a.default,
+      kind: a.kind,
+      model: a.model || '',
+      ready: st.ready,
+      reason: st.reason,
+      // Capabilities the panel switches chrome on. `history`/`sessions` are true
+      // for every agent (the JSONL store backs the non-OpenClaw ones), so the
+      // drawer and the poll never need an agent-specific branch. `terminal` gates
+      // the ↗ hand-off, `usage` the claudebar plan strip.
+      caps: { history: true, sessions: true, terminal: !!a.terminal, usage: !!a.usage },
+    });
+  }
+  return out;
+}
+
+// ---- JSONL chat store (every agent except OpenClaw) ------------------------
+// One append-only .jsonl per conversation, plus a tiny .meta.json for adapter
+// state (Claude Code's resumable session id). Append-only because a turn must
+// never be able to truncate a transcript: a crashed write costs the last line,
+// not the chat.
+function safeSlug(s) {
+  return String(s || '')
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 80);
+}
+
+// The panel passes opaque session keys. For non-OpenClaw agents they look like
+// "<agentId>:<slug>" (and "<agentId>:flyout-<ts>" for a new chat, which IS a
+// real session here — unlike OpenClaw, there is no shared brain to pin it to).
+function storeSlug(agentId, key) {
+  let s = String(key || '');
+  if (s.startsWith(agentId + ':')) s = s.slice(agentId.length + 1);
+  return safeSlug(s) || 'main';
+}
+function storeKey(agentId, slug) {
+  return `${agentId}:${slug}`;
+}
+
+const chatStore = {
+  dir(agentId) {
+    return `${CHAT_STORE}/${safeSlug(agentId)}`;
+  },
+  file(agentId, slug) {
+    return `${this.dir(agentId)}/${safeSlug(slug)}.jsonl`;
+  },
+  metaFile(agentId, slug) {
+    return `${this.dir(agentId)}/${safeSlug(slug)}.meta.json`;
+  },
+  read(agentId, slug) {
+    const out = [];
+    let raw = '';
+    try { raw = fs.readFileSync(this.file(agentId, slug), 'utf8'); } catch (_) { return out; }
+    for (const line of raw.split('\n')) {
+      const t = line.trim();
+      if (!t) continue;
+      let o;
+      try { o = JSON.parse(t); } catch (_) { continue; }
+      if (!o || (o.role !== 'user' && o.role !== 'assistant')) continue;
+      const text = String(o.content || '');
+      if (!text.trim()) continue;
+      out.push({ role: o.role, content: text });
+    }
+    return out;
+  },
+  append(agentId, slug, rows) {
+    try {
+      fs.mkdirSync(this.dir(agentId), { recursive: true });
+      fs.appendFileSync(
+        this.file(agentId, slug),
+        rows.map(r => JSON.stringify({ role: r.role, content: r.content, t: Date.now() })).join('\n') + '\n'
+      );
+    } catch (e) {
+      console.error(`[bridge] could not write chat store: ${firstLine(e)}`);
+    }
+  },
+  meta(agentId, slug) {
+    return readJsonFile(this.metaFile(agentId, slug)) || {};
+  },
+  setMeta(agentId, slug, patch) {
+    try {
+      fs.mkdirSync(this.dir(agentId), { recursive: true });
+      const next = { ...this.meta(agentId, slug), ...patch };
+      fs.writeFileSync(this.metaFile(agentId, slug), JSON.stringify(next, null, 2));
+    } catch (e) {
+      console.error(`[bridge] could not write chat meta: ${firstLine(e)}`);
+    }
+  },
+  // Drawer listing: newest first, titled from the first human line.
+  list(agentId) {
+    let names = [];
+    try { names = fs.readdirSync(this.dir(agentId)); } catch (_) { return []; }
+    const out = [];
+    for (const n of names) {
+      if (!n.endsWith('.jsonl')) continue;
+      const slug = n.slice(0, -'.jsonl'.length);
+      let updatedAt = 0;
+      try { updatedAt = Math.floor(fs.statSync(`${this.dir(agentId)}/${n}`).mtimeMs); } catch (_) {}
+      const msgs = this.read(agentId, slug);
+      const firstUser = msgs.find(m => m.role === 'user');
+      if (!firstUser && slug !== 'main') continue; // empty throwaway
+      out.push({
+        key: storeKey(agentId, slug),
+        sessionId: slug,
+        updatedAt,
+        title: firstUser ? firstUser.content.replace(/\s+/g, ' ').slice(0, 60) : storeKey(agentId, slug),
+      });
+    }
+    return out.sort((a, b) => b.updatedAt - a.updatedAt);
+  },
+};
+
+// The ↗ button's command for one chat: the resume form once the adapter has a
+// session to resume, otherwise a plain launch. '' means "this agent has no CLI",
+// which is why the panel hides ↗ for e.g. LM Studio.
+function terminalCmdFor(a, slug) {
+  if (!a.terminal) return '';
+  const meta = chatStore.meta(a.id, slug);
+  if (meta.cliSession && a.terminalResumeCmd)
+    return a.terminalResumeCmd.split('{cliSession}').join(meta.cliSession);
+  return a.terminalCmd || '';
+}
+
+// ---- upstream HTTP (streaming) ---------------------------------------------
+function joinUrl(base, tail) {
+  return String(base || '').replace(/\/+$/, '') + tail;
+}
+
+// POST and hand back every response line as it arrives. Resolves when the
+// upstream closes; rejects with the upstream's own error body on a non-2xx, so
+// "model not loaded" reaches the chat bubble instead of a bare status code.
+function streamPost({ url, headers, body, onLine, timeoutMs }) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(url); } catch (e) { return reject(new Error(`bad base URL: ${url}`)); }
+    const mod = u.protocol === 'https:' ? https : http;
+    const req = mod.request(u, { method: 'POST', headers }, res => {
+      res.setEncoding('utf8');
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        let err = '';
+        res.on('data', d => { if (err.length < 8192) err += d; });
+        res.on('end', () => {
+          let detail = err.trim();
+          try {
+            const j = JSON.parse(detail);
+            detail = (j.error && (j.error.message || j.error)) || j.message || detail;
+          } catch (_) {}
+          reject(new Error(`upstream ${res.statusCode}: ${String(detail).slice(0, 400) || '(no body)'}`));
+        });
+        return;
+      }
+      let buf = '';
+      res.on('data', d => {
+        buf += d;
+        let nl;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          try { onLine(line.trim()); } catch (_) {}
+        }
+      });
+      res.on('end', () => {
+        if (buf.trim()) { try { onLine(buf.trim()); } catch (_) {} }
+        resolve();
+      });
+      res.on('error', reject);
+    });
+    req.on('error', e => reject(new Error(`could not reach the agent: ${firstLine(e)}`)));
+    if (timeoutMs) req.setTimeout(timeoutMs, () => req.destroy(new Error('upstream timed out')));
+    req.end(body);
+  });
+}
+
+function getJson(url, headers, timeoutMs = 1500) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(url); } catch (e) { return reject(e); }
+    const mod = u.protocol === 'https:' ? https : http;
+    const req = mod.request(u, { method: 'GET', headers }, res => {
+      let b = '';
+      res.setEncoding('utf8');
+      res.on('data', d => { if (b.length < 1024 * 1024) b += d; });
+      res.on('end', () => {
+        try { resolve(JSON.parse(b)); } catch (e) { reject(e); }
+      });
+    });
+    req.on('error', reject);
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('timeout')));
+    req.end();
+  });
+}
+
+// A local server serves whatever model the user happens to have loaded, so an
+// empty `model` means "ask". Cached briefly: the answer changes only when the
+// user swaps models in LM Studio / Ollama.
+const modelCache = new Map();
+async function resolveModel(a) {
+  if (a.model) return a.model;
+  const hit = modelCache.get(a.id);
+  if (hit && Date.now() - hit.at < 60000) return hit.model;
+  const headers = { Accept: 'application/json' };
+  const key = apiKeyFor(a);
+  if (key) headers.Authorization = 'Bearer ' + key;
+  const j = await getJson(joinUrl(a.baseUrl, '/models'), headers).catch(() => null);
+  const first = j && Array.isArray(j.data) && j.data.length ? j.data[0].id : '';
+  if (!first)
+    throw new Error(
+      `no model is loaded${a.hint ? ` — ${a.hint}` : ''}. Set "model" for "${a.id}" in ${AGENTS_FILE} to pick one explicitly.`
+    );
+  modelCache.set(a.id, { at: Date.now(), model: first });
+  return first;
+}
+
+// Reasoning ("thinking") arrives as many tiny deltas — "The user is asking", "me
+// to reply", ",", … — and the activity line shows one status at a time, so
+// emitting each delta on its own makes it flicker a word at a time and read as
+// gibberish. Accumulate, and show the tail of the sentence so far.
+function thoughtTicker() {
+  let buf = '';
+  return {
+    push(text) {
+      buf = (buf + ' ' + String(text || '')).replace(/\s+/g, ' ').trim();
+      return '\u{1F4AD} ' + buf.slice(-160);
+    },
+    reset() { buf = ''; },
+  };
+}
+
+// ---- adapters --------------------------------------------------------------
+// Each returns the number of visible characters streamed, and reports progress
+// through the same onEvent({kind:'content'|'status'}) contract the OpenClaw ACP
+// path uses — so the SSE writer downstream is agent-agnostic.
+
+async function runOpenAIChat(a, messages, onEvent) {
+  const model = await resolveModel(a);
+  const key = apiKeyFor(a);
+  const headers = { 'Content-Type': 'application/json', Accept: 'text/event-stream', ...(a.headers || {}) };
+  if (key) headers.Authorization = 'Bearer ' + key;
+  const body = JSON.stringify({ model, messages, stream: true, ...(a.params || {}) });
+  let streamed = 0;
+  let plain = ''; // a server that ignored stream:true hands back one JSON object
+  const think = thoughtTicker();
+
+  await streamPost({
+    url: joinUrl(a.baseUrl, '/chat/completions'),
+    headers,
+    body,
+    timeoutMs: (parseInt(AGENT_TIMEOUT, 10) + 30) * 1000,
+    onLine: line => {
+      if (!line) return;
+      if (!line.startsWith('data:')) {
+        if (line.startsWith('{') || plain) plain += line;
+        return;
+      }
+      const d = line.slice(5).trim();
+      if (!d || d === '[DONE]') return;
+      let j;
+      try { j = JSON.parse(d); } catch (_) { return; }
+      if (j.error) throw new Error(String((j.error && j.error.message) || j.error));
+      const choice = (j.choices && j.choices[0]) || {};
+      const delta = choice.delta || {};
+      // Local reasoning models (Qwen/DeepSeek builds in LM Studio, Ollama) stream
+      // their chain of thought in a side field. Show it as transient activity,
+      // exactly like OpenClaw's thought chunks — never persist it.
+      const reasoning = delta.reasoning_content || delta.reasoning;
+      if (typeof reasoning === 'string' && reasoning.length)
+        onEvent({ kind: 'status', text: think.push(reasoning) });
+      if (typeof delta.content === 'string' && delta.content.length) {
+        think.reset();
+        streamed += delta.content.length;
+        onEvent({ kind: 'content', text: delta.content });
+      }
+    },
+  });
+
+  if (!streamed && plain.trim()) {
+    try {
+      const j = JSON.parse(plain);
+      const text = j.choices && j.choices[0] && j.choices[0].message ? j.choices[0].message.content || '' : '';
+      if (text) {
+        streamed += text.length;
+        onEvent({ kind: 'content', text });
+      }
+    } catch (_) {}
+  }
+  return streamed;
+}
+
+async function runAnthropicChat(a, messages, onEvent) {
+  const key = apiKeyFor(a);
+  if (!key) throw new Error(`no API key for ${a.label} (set ${a.apiKeyEnv || 'a key'} or add it to ${KEYS_FILE})`);
+  // The Messages API takes `system` out of band, not as a role.
+  const system = messages.filter(m => m.role === 'system').map(m => m.content).join('\n\n');
+  const convo = messages.filter(m => m.role === 'user' || m.role === 'assistant');
+  const body = JSON.stringify({
+    model: a.model || 'claude-sonnet-5',
+    max_tokens: a.maxTokens || 8192,
+    stream: true,
+    ...(system ? { system } : {}),
+    messages: convo,
+    ...(a.params || {}),
+  });
+  let streamed = 0;
+  const think = thoughtTicker();
+  await streamPost({
+    url: joinUrl(a.baseUrl || 'https://api.anthropic.com/v1', '/messages'),
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+      'x-api-key': key,
+      'anthropic-version': a.anthropicVersion || '2023-06-01',
+      ...(a.headers || {}),
+    },
+    body,
+    timeoutMs: (parseInt(AGENT_TIMEOUT, 10) + 30) * 1000,
+    onLine: line => {
+      if (!line.startsWith('data:')) return;
+      const d = line.slice(5).trim();
+      if (!d) return;
+      let j;
+      try { j = JSON.parse(d); } catch (_) { return; }
+      if (j.type === 'error') throw new Error(String((j.error && j.error.message) || 'upstream error'));
+      if (j.type !== 'content_block_delta' || !j.delta) return;
+      if (j.delta.type === 'text_delta' && typeof j.delta.text === 'string' && j.delta.text.length) {
+        think.reset();
+        streamed += j.delta.text.length;
+        onEvent({ kind: 'content', text: j.delta.text });
+      } else if (j.delta.type === 'thinking_delta' && j.delta.thinking) {
+        onEvent({ kind: 'status', text: think.push(j.delta.thinking) });
+      }
+    },
+  });
+  return streamed;
+}
+
+// Claude Code, headless. `-p --output-format stream-json --include-partial-messages`
+// emits NDJSON: `stream_event` frames carry token deltas, `assistant` frames carry
+// whole messages (including tool_use), `result` closes the turn. We prefer the
+// deltas and IGNORE the final assistant text when we already streamed it —
+// otherwise every reply would render twice.
+//
+// Sessions are the CLI's own: we mint a uuid on the first turn (--session-id) and
+// resume it afterwards (--resume), so the flyout and `claude --resume <id>` in a
+// terminal are the same conversation.
+// Claude Code writes non-fatal notices to stderr (e.g. "Ignoring 58
+// permissions.allow entries from …"), so the FIRST stderr line is usually not the
+// failure. Prefer the last line that isn't one of those notices.
+function cliError(s) {
+  const lines = String(s || '').split('\n').map(l => l.trim()).filter(Boolean);
+  const real = lines.filter(l => !/^Ignoring \d+ /.test(l));
+  return (real.length ? real[real.length - 1] : lines[lines.length - 1]) || '';
+}
+
+function runClaudeCli(a, ref, message, onEvent) {
+  return new Promise((resolve, reject) => {
+    const bin = a.bin || 'claude';
+    const args = ['-p', '--output-format', 'stream-json', '--include-partial-messages', '--verbose'];
+    if (ref.cliSession) args.push('--resume', ref.cliSession);
+    else {
+      ref.cliSession = randomUUID();
+      ref.fresh = true;
+      args.push('--session-id', ref.cliSession);
+    }
+    if (a.model) args.push('--model', a.model);
+    if (a.permissionMode) args.push('--permission-mode', a.permissionMode);
+    if (a.allowedTools) args.push('--allowed-tools', a.allowedTools);
+    if (Array.isArray(a.extraArgs)) args.push(...a.extraArgs.map(String));
+    // The prompt goes on STDIN, not argv. `--allowed-tools` (and several other
+    // flags) are variadic, so a trailing positional prompt gets eaten as one more
+    // tool name and the CLI then dies with "Input must be provided either through
+    // stdin or as a prompt argument". Stdin also sidesteps ARG_MAX, which matters
+    // because the panel folds attachment paths into the message.
+
+    let settled = false;
+    let streamed = 0;
+    let sawDelta = false;
+    const think = thoughtTicker();
+    let resultText = '';
+    let failed = '';
+    let stderr = '';
+    const child = spawn(bin, args, {
+      cwd: a.cwd || HOME,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: process.env,
+    });
+    const finish = (fn, arg) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { child.kill(); } catch (_) {}
+      fn(arg);
+    };
+    child.stdin.on('error', () => {}); // a CLI that died early must not crash us
+    try { child.stdin.end(message); } catch (_) {}
+    const timer = setTimeout(
+      () => finish(reject, new Error('Claude Code turn timed out')),
+      (parseInt(AGENT_TIMEOUT, 10) + 30) * 1000
+    );
+    child.on('error', e => finish(reject, new Error(`could not start ${bin}: ${firstLine(e)}`)));
+    child.stderr.on('data', d => { if (stderr.length < 8192) stderr += d.toString(); });
+
+    let buf = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', d => {
+      buf += d;
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        let o;
+        try { o = JSON.parse(line); } catch (_) { continue; }
+
+        if (o.type === 'stream_event' && o.event) {
+          const e = o.event;
+          if (e.type === 'content_block_delta' && e.delta) {
+            if (e.delta.type === 'text_delta' && typeof e.delta.text === 'string' && e.delta.text.length) {
+              sawDelta = true;
+              think.reset();
+              streamed += e.delta.text.length;
+              onEvent({ kind: 'content', text: e.delta.text });
+            } else if (e.delta.type === 'thinking_delta' && e.delta.thinking) {
+              onEvent({ kind: 'status', text: think.push(e.delta.thinking) });
+            }
+          }
+          continue;
+        }
+        if (o.type === 'assistant' && o.message) {
+          if (o.error) failed = String(o.error);
+          for (const blk of o.message.content || []) {
+            if (blk.type === 'tool_use') {
+              onEvent({ kind: 'status', text: '\u{2699} ' + String(blk.name || 'tool').slice(0, 120) });
+            } else if (blk.type === 'text' && !sawDelta && blk.text) {
+              streamed += blk.text.length;
+              onEvent({ kind: 'content', text: blk.text });
+            }
+          }
+          continue;
+        }
+        if (o.type === 'result') {
+          resultText = typeof o.result === 'string' ? o.result : '';
+          if (o.is_error) failed = resultText || failed || 'Claude Code reported an error';
+          continue;
+        }
+      }
+    });
+
+    child.on('exit', code => {
+      if (failed && !streamed) return finish(reject, new Error(failed));
+      if (!streamed && resultText) {
+        streamed += resultText.length;
+        onEvent({ kind: 'content', text: resultText });
+      }
+      if (!streamed)
+        return finish(reject, new Error(cliError(stderr) || `${bin} exited (${code}) without a reply`));
+      finish(resolve, streamed);
+    });
+  });
+}
+
 // ---- HTTP helpers ----------------------------------------------------------
 
 function sendJson(res, code, obj) {
   const body = JSON.stringify(obj);
-  res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+  res.writeHead(code, { 'Content-Type': 'application/json' });
   res.end(body);
 }
 
-function sseChunk(res, content) {
+// Reason string when a request must be refused (see ALLOWED_HOSTS), else null.
+function loopbackViolation(req) {
+  if (req.headers.origin) return 'cross-origin denied';
+  if (!ALLOWED_HOSTS.has(String(req.headers.host || '').toLowerCase())) return 'bad host';
+  return null;
+}
+
+// Header values are attacker-controlled; keep them out of the log verbatim.
+function logSafe(v) {
+  return String(v || '-').replace(/[^\x20-\x7e]/g, '?').slice(0, 100);
+}
+
+function sseChunk(res, content, model) {
   res.write('data: ' + JSON.stringify({
-    id: 'chatcmpl-openclaw',
+    id: 'chatcmpl-' + (model || MODEL_ID),
     object: 'chat.completion.chunk',
-    model: MODEL_ID,
+    model: model || MODEL_ID,
     choices: [{ index: 0, delta: { content }, finish_reason: null }],
   }) + '\n\n');
 }
 
 // Transient tool/thinking activity in a non-standard `delta.status` field.
 // Generic OpenAI clients ignore it harmlessly; the sidebar renders it live.
-function sseStatus(res, status) {
+function sseStatus(res, status, model) {
   res.write('data: ' + JSON.stringify({
-    id: 'chatcmpl-openclaw',
+    id: 'chatcmpl-' + (model || MODEL_ID),
     object: 'chat.completion.chunk',
-    model: MODEL_ID,
+    model: model || MODEL_ID,
     choices: [{ index: 0, delta: { status }, finish_reason: null }],
   }) + '\n\n');
+}
+
+// ---- turn handlers (one per agent family) ----------------------------------
+
+// The OpenClaw path, unchanged in behaviour: ensure the gateway is up, stream via
+// ACP, fall back to the one-shot CLI. Lifted into a function so the route can
+// dispatch on agent kind without this logic drifting.
+async function openclawTurn(res, parsed, msg) {
+  let sessionKey = DEFAULT_SESSION;
+  if (parsed.session && typeof parsed.session === 'string') sessionKey = parsed.session;
+  // Continuity pin: the client mints a throwaway `agent:main:flyout-<ts>`
+  // session on (re)launch, which would orphan the running conversation onto
+  // a fresh key with no history. Coerce those ephemeral keys back to the
+  // stable default so the flyout is one continuous brain. Deliberate drawer
+  // switches to *named* sessions are still honoured.
+  if (/^agent:main:flyout-\d+$/.test(sessionKey)) {
+    if (sessionKey !== DEFAULT_SESSION)
+      console.error(`[bridge] pinned ephemeral ${sessionKey} -> ${DEFAULT_SESSION}`);
+    sessionKey = DEFAULT_SESSION;
+  }
+
+  let streamedAny = false;
+  // bring OpenClaw up before attempting a turn, if needed
+  if (AUTOSTART_GATEWAY) {
+    const up = await ensureGatewayUp(() => sseStatus(res, '⚙ starting OpenClaw…'));
+    if (!up) {
+      sseChunk(res, "**Bridge**: the OpenClaw gateway isn't running and could not be started automatically. Start it with `systemctl --user start openclaw-gateway` and try again.");
+      return;
+    }
+  }
+  try {
+    if (STREAM_ENABLED) {
+      const n = await runAgentStreaming(msg, sessionKey, ev => {
+        if (ev.kind === 'content') {
+          streamedAny = true;
+          sseChunk(res, ev.text);
+        } else {
+          sseStatus(res, ev.text);
+        }
+      });
+      if (!n) throw new Error('acp produced no output'); // fall back to one-shot
+    } else {
+      throw new Error('streaming disabled'); // jump straight to one-shot
+    }
+  } catch (streamErr) {
+    if (streamedAny) {
+      // Partial stream then failure — can't safely restart without duplicating
+      // text. End the turn; the reply so far is already delivered.
+      console.error('[bridge] stream failed after partial output:', firstLine(streamErr));
+      if (TRANSIENT_RE.test(streamErr && streamErr.message ? streamErr.message : ''))
+        sseChunk(res, '\n\n_(connection interrupted — reply may be incomplete)_');
+    } else {
+      // Nothing streamed yet: fall back to the one-shot path (with retry).
+      console.error('[bridge] streaming path yielded nothing, falling back to one-shot:', firstLine(streamErr));
+      try {
+        const reply = await runAgentResilient(msg, sessionKey);
+        const parts = reply.match(/\S+\s*/g) || [reply];
+        for (const p of parts) sseChunk(res, p);
+      } catch (e) {
+        console.error('[bridge] one-shot turn failed:', firstLine(e));
+        const emsg = e && e.message ? e.message : '';
+        const claim = /turn claim|active run|already has an active/i.test(emsg);
+        const transient = TRANSIENT_RE.test(emsg);
+        sseChunk(res, claim
+          ? '**Bridge**: the main agent is still finishing its previous turn, so this message could not start yet. Please send it again in a moment.'
+          : transient
+            ? '**Bridge**: the gateway was busy or restarting and the turn was interrupted — try again in a moment.'
+            : '**Bridge error**: ' + e.message);
+      }
+    }
+  }
+}
+
+// Every other agent. These have no transcript database, so THIS function owns
+// the conversation: it replays the stored tail as context (except for Claude
+// Code, which resumes its own session), streams the reply out, and appends the
+// turn to the JSONL store so /history and the drawer see it.
+async function externalTurn(res, a, parsed, msg) {
+  const slug = storeSlug(a.id, parsed.session);
+  const model = a.id;
+
+  const st = await agentStatus(a);
+  if (!st.ready) {
+    sseChunk(res, `**${a.label}** isn't reachable — ${st.reason}`, model);
+    chatStore.append(a.id, slug, [{ role: 'user', content: msg }]);
+    return;
+  }
+
+  let streamedAny = false;
+  let reply = '';
+  const onEvent = ev => {
+    if (ev.kind === 'content') {
+      streamedAny = true;
+      reply += ev.text;
+      sseChunk(res, ev.text, model);
+    } else {
+      sseStatus(res, ev.text, model);
+    }
+  };
+
+  try {
+    if (a.kind === 'claude-cli') {
+      // Claude Code remembers the conversation itself; we only carry its id.
+      const meta = chatStore.meta(a.id, slug);
+      const ref = { cliSession: meta.cliSession || '', fresh: false };
+      try {
+        await runClaudeCli(a, ref, msg, onEvent);
+      } catch (e) {
+        const emsg = (e && e.message) || '';
+        // A resumable session can be gone (history pruned, store moved). Start a
+        // fresh one once rather than dead-ending the chat on every later turn.
+        if (ref.cliSession && !ref.fresh && !streamedAny && /no conversation|not found|resume|session/i.test(emsg)) {
+          console.error(`[bridge] claude resume failed (${firstLine(e)}) — starting a fresh CLI session`);
+          const ref2 = { cliSession: '', fresh: false };
+          await runClaudeCli(a, ref2, msg, onEvent);
+          ref.cliSession = ref2.cliSession;
+        } else {
+          throw e;
+        }
+      }
+      if (ref.cliSession && ref.cliSession !== meta.cliSession)
+        chatStore.setMeta(a.id, slug, { cliSession: ref.cliSession });
+    } else {
+      // Stateless HTTP agents: replay the tail of the stored conversation, else
+      // every turn would arrive with no memory of the last one.
+      const tail = chatStore.read(a.id, slug).slice(-Math.max(2, CONTEXT_MESSAGES));
+      const messages = [];
+      if (a.system) messages.push({ role: 'system', content: a.system });
+      messages.push(...tail, { role: 'user', content: msg });
+      if (a.kind === 'anthropic') await runAnthropicChat(a, messages, onEvent);
+      else await runOpenAIChat(a, messages, onEvent);
+    }
+  } catch (e) {
+    console.error(`[bridge] ${a.id} turn failed: ${firstLine(e)}`);
+    if (streamedAny) sseChunk(res, `\n\n_(interrupted — ${firstLine(e)})_`, model);
+    else sseChunk(res, `**${a.label} error**: ${firstLine(e)}`, model);
+  }
+
+  // Persist the user's message either way: the panel shows it optimistically, and
+  // a failed turn that vanished from /history would look like the message was
+  // never sent.
+  const rows = [{ role: 'user', content: msg }];
+  if (reply.trim()) rows.push({ role: 'assistant', content: reply });
+  chatStore.append(a.id, slug, rows);
 }
 
 // ---- server ----------------------------------------------------------------
 
 const server = http.createServer((req, res) => {
+  const denied = loopbackViolation(req);
+  if (denied) {
+    console.error(
+      `[bridge] refused ${logSafe(req.method)} (${denied}; ` +
+        `origin=${logSafe(req.headers.origin)} host=${logSafe(req.headers.host)})`
+    );
+    return sendJson(res, 403, { error: { message: denied } });
+  }
+
   const url = new URL(req.url, `http://${HOST}:${PORT}`);
   const path = url.pathname;
 
+  // One synthetic model per agent, so a generic OpenAI client can pick a bot by
+  // name (`{"model":"lmstudio"}`) with no knowledge of this bridge.
   if (req.method === 'GET' && path.startsWith('/v1/models')) {
-    return sendJson(res, 200, { object: 'list', data: [{ id: MODEL_ID, object: 'model', owned_by: 'openclaw' }] });
+    return sendJson(res, 200, {
+      object: 'list',
+      data: agents().map(a => ({ id: a.id, object: 'model', owned_by: 'openclaw-flyout' })),
+    });
+  }
+
+  // --- the agent picker's menu (display-only; no URLs, no keys) ---
+  if (req.method === 'GET' && path === '/agents') {
+    agentsPublic()
+      .then(list => sendJson(res, 200, { agents: list, default: defaultAgent().id }))
+      .catch(e => sendJson(res, 500, { error: { message: firstLine(e) } }));
+    return;
   }
 
   // --- recent-chats list ---
   if (req.method === 'GET' && path === '/sessions') {
+    const agent = resolveAgent(url.searchParams.get('agent'));
+    if (agent.kind !== 'openclaw') return sendJson(res, 200, { agent: agent.id, sessions: chatStore.list(agent.id) });
     sessionIndex().then(sessions => {
       const list = sessions
         .filter(s => isChatSession(s.key))
@@ -483,6 +1492,18 @@ const server = http.createServer((req, res) => {
 
   // --- transcript for one session ---
   if (req.method === 'GET' && path === '/history') {
+    const agent = resolveAgent(url.searchParams.get('agent'));
+    if (agent.kind !== 'openclaw') {
+      const slug = storeSlug(agent.id, url.searchParams.get('session'));
+      return sendJson(res, 200, {
+        agent: agent.id,
+        session: storeKey(agent.id, slug),
+        messages: chatStore.read(agent.id, slug),
+        // The ↗ hand-off command for THIS chat. Resolved here because only the
+        // bridge knows the adapter's session id — the panel just runs it.
+        terminalCmd: terminalCmdFor(agent, slug),
+      });
+    }
     const key = url.searchParams.get('session') || DEFAULT_SESSION;
     sessionIndex().then(sessions => {
       const s = sessions.find(x => x.key === key);
@@ -500,84 +1521,27 @@ const server = http.createServer((req, res) => {
       if (body.length > 16 * 1024 * 1024) req.destroy();
     });
     req.on('end', async () => {
-      let msg = '';
-      let sessionKey = DEFAULT_SESSION;
-      try {
-        const parsed = JSON.parse(body);
-        msg = lastUserMessage(parsed.messages);
-        if (parsed.session && typeof parsed.session === 'string') sessionKey = parsed.session;
-        // Continuity pin: the client mints a throwaway `agent:main:flyout-<ts>`
-        // session on (re)launch, which would orphan the running conversation onto
-        // a fresh key with no history. Coerce those ephemeral keys back to the
-        // stable default so the flyout is one continuous brain. Deliberate drawer
-        // switches to *named* sessions are still honoured.
-        if (/^agent:main:flyout-\d+$/.test(sessionKey)) {
-          if (sessionKey !== DEFAULT_SESSION)
-            console.error(`[bridge] pinned ephemeral ${sessionKey} -> ${DEFAULT_SESSION}`);
-          sessionKey = DEFAULT_SESSION;
-        }
-      } catch (_) {
-        /* fall through */
-      }
+      let parsed = {};
+      try { parsed = JSON.parse(body) || {}; } catch (_) { parsed = {}; }
+      const msg = lastUserMessage(parsed.messages);
+      // Which bot answers. `agent` is the flyout's field; `model` is the standard
+      // OpenAI one, so a generic client can choose with no bridge-specific body.
+      const agent = resolveAgent(parsed.agent || parsed.model);
       if (!msg) return sendJson(res, 400, { error: { message: 'No user message' } });
 
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive',
-        'Access-Control-Allow-Origin': '*',
       });
-      let streamedAny = false;
-      // bring OpenClaw up before attempting a turn, if needed
-      if (AUTOSTART_GATEWAY) {
-        const up = await ensureGatewayUp(() => sseStatus(res, '⚙ starting OpenClaw…'));
-        if (!up) {
-          sseChunk(res, "**Bridge**: the OpenClaw gateway isn't running and could not be started automatically. Start it with `systemctl --user start openclaw-gateway` and try again.");
-          res.write('data: [DONE]\n\n');
-          res.end();
-          return;
-        }
-      }
       try {
-        if (STREAM_ENABLED) {
-          const n = await runAgentStreaming(msg, sessionKey, ev => {
-            if (ev.kind === 'content') {
-              streamedAny = true;
-              sseChunk(res, ev.text);
-            } else {
-              sseStatus(res, ev.text);
-            }
-          });
-          if (!n) throw new Error('acp produced no output'); // fall back to one-shot
-        } else {
-          throw new Error('streaming disabled'); // jump straight to one-shot
-        }
-      } catch (streamErr) {
-        if (streamedAny) {
-          // Partial stream then failure — can't safely restart without duplicating
-          // text. End the turn; the reply so far is already delivered.
-          console.error('[bridge] stream failed after partial output:', firstLine(streamErr));
-          if (TRANSIENT_RE.test(streamErr && streamErr.message ? streamErr.message : ''))
-            sseChunk(res, '\n\n_(connection interrupted — reply may be incomplete)_');
-        } else {
-          // Nothing streamed yet: fall back to the one-shot path (with retry).
-          console.error('[bridge] streaming path yielded nothing, falling back to one-shot:', firstLine(streamErr));
-          try {
-            const reply = await runAgentResilient(msg, sessionKey);
-            const parts = reply.match(/\S+\s*/g) || [reply];
-            for (const p of parts) sseChunk(res, p);
-          } catch (e) {
-            console.error('[bridge] one-shot turn failed:', firstLine(e));
-            const emsg = e && e.message ? e.message : '';
-            const claim = /turn claim|active run|already has an active/i.test(emsg);
-            const transient = TRANSIENT_RE.test(emsg);
-            sseChunk(res, claim
-              ? '**Bridge**: the main agent is still finishing its previous turn, so this message could not start yet. Please send it again in a moment.'
-              : transient
-                ? '**Bridge**: the gateway was busy or restarting and the turn was interrupted — try again in a moment.'
-                : '**Bridge error**: ' + e.message);
-          }
-        }
+        if (agent.kind === 'openclaw') await openclawTurn(res, parsed, msg);
+        else await externalTurn(res, agent, parsed, msg);
+      } catch (e) {
+        // Belt-and-braces: a handler that throws must still close the stream, or
+        // the panel's curl hangs until its timeout with a half-rendered bubble.
+        console.error(`[bridge] unhandled turn failure (${agent.id}): ${firstLine(e)}`);
+        sseChunk(res, `**Bridge error**: ${firstLine(e)}`, agent.id);
       }
       res.write('data: [DONE]\n\n');
       res.end();
@@ -589,8 +1553,10 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
+  const ids = agents().map(a => (a.default ? a.id + '*' : a.id)).join(', ');
   console.log(
     `openclaw-ai-bridge listening on http://${HOST}:${PORT} ` +
-      `(chat -> default session ${DEFAULT_SESSION}; +/sessions +/history)`
+      `(chat -> default session ${DEFAULT_SESSION}; +/agents +/sessions +/history)`
   );
+  console.log(`[bridge] agents: ${ids}  (* = default; config: ${AGENTS_FILE})`);
 });
