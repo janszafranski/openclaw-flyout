@@ -658,10 +658,13 @@ ShellRoot {
         // --retry-connrefused + --retry: if the bridge is momentarily down (e.g. a
         // restart to apply a fix, or a blip), wait it out silently instead of
         // showing a dead "Can't reach the bridge" screen. ~5 tries over ~10s covers
-        // a bridge restart; --retry-all-errors so transient 5xx/refusals also retry.
+        // a bridge restart.
+        // Deliberately NOT --retry-all-errors: that also retries once the bridge has
+        // already accepted the POST (e.g. the stream dropping mid-turn), which re-sends
+        // the prompt and makes the agent run the turn a second time — with shell and
+        // filesystem tools, that is a real hazard, not just a duplicate reply.
         chatProc.command = ["curl", "-N", "-s", "-X", "POST",
             "--retry", "5", "--retry-connrefused", "--retry-delay", "2",
-            "--retry-all-errors",
             root.base + "/v1/chat/completions",
             "-H", "Content-Type: application/json",
             "-d", payload];
