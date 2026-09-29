@@ -417,7 +417,10 @@ function isChatSession(key) {
   if (/:cron:|:run:|:hook:|:node:|:subagent:/.test(key)) return false;
   const name = key.replace(/^agent:[^:]+:/, '');
   if (/test|diag|probe|selftest|healthprobe|flytest|\bempty\b/i.test(name)) return false;
-  if (/^flyout-\d/i.test(name)) return false;
+  // `flyout-<ts>` ("✚ New chat") used to be hidden here because the chat turn was
+  // pinned to DEFAULT_SESSION, so those keys held nothing worth clicking. They are
+  // real sessions now, and the drawer is the only way back to one, so they list
+  // like any other chat. Empty ones still drop out on the null-title filter below.
   return true;
 }
 
@@ -505,17 +508,15 @@ const server = http.createServer((req, res) => {
       try {
         const parsed = JSON.parse(body);
         msg = lastUserMessage(parsed.messages);
+        // The session key is honoured verbatim. `agent:main:flyout-<ts>` keys used
+        // to be pinned back to DEFAULT_SESSION here so the flyout was "one
+        // continuous brain" across relaunches; that pin was removed because it made
+        // "✚ New chat" lie in both directions: the turn went to the default session
+        // while /history (never pinned) looked the ephemeral key up, missed, and
+        // returned [] — so after a restart the panel reopened blank and the
+        // conversation looked lost. The relaunch case the pin existed for is already
+        // covered by the on-disk lastSession, which reopens the chat you were on.
         if (parsed.session && typeof parsed.session === 'string') sessionKey = parsed.session;
-        // Continuity pin: the client mints a throwaway `agent:main:flyout-<ts>`
-        // session on (re)launch, which would orphan the running conversation onto
-        // a fresh key with no history. Coerce those ephemeral keys back to the
-        // stable default so the flyout is one continuous brain. Deliberate drawer
-        // switches to *named* sessions are still honoured.
-        if (/^agent:main:flyout-\d+$/.test(sessionKey)) {
-          if (sessionKey !== DEFAULT_SESSION)
-            console.error(`[bridge] pinned ephemeral ${sessionKey} -> ${DEFAULT_SESSION}`);
-          sessionKey = DEFAULT_SESSION;
-        }
       } catch (_) {
         /* fall through */
       }
@@ -591,6 +592,6 @@ const server = http.createServer((req, res) => {
 server.listen(PORT, HOST, () => {
   console.log(
     `openclaw-ai-bridge listening on http://${HOST}:${PORT} ` +
-      `(chat -> default session ${DEFAULT_SESSION}; +/sessions +/history)`
+      `(chat -> requested session, default ${DEFAULT_SESSION}; +/sessions +/history)`
   );
 });

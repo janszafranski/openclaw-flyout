@@ -320,14 +320,17 @@ ShellRoot {
                         }
                     } catch (e) { /* partial line — completes on next read */ }
                 }
-                if (changed)
+                // curIdx is -1 once the view has moved off this turn's session
+                // (switchSession / newChat), and the model may also be shorter than
+                // it was. Only write while the target row still exists.
+                if (changed && root.curIdx >= 0 && root.curIdx < chatModel.count)
                     chatModel.set(root.curIdx, { "role": "assistant", "content": root.streamBuf });
             }
         }
         onExited: function(exitCode, exitStatus) {
             root.busy = false;
             root.activity = "";
-            if (root.curIdx >= 0 && root.streamBuf.length === 0)
+            if (root.curIdx >= 0 && root.curIdx < chatModel.count && root.streamBuf.length === 0)
                 chatModel.set(root.curIdx, { "role": "assistant",
                     "content": exitCode === 0 ? "(no reply)"
                         : "**Can't reach the bridge.** Is `openclaw-ai-bridge.service` running? (curl exit " + exitCode + ")" });
@@ -473,7 +476,11 @@ ShellRoot {
         function lock(): void {
             root.shown = true;
             root.pinned = true;
-            root.currentSession = "agent:main:ai-flyout";
+            // Go through switchSession, not a bare assignment: it clears the outgoing
+            // transcript, which is what makes the switch actually visible (see
+            // switchSession) — assigning currentSession alone left the previous chat's
+            // text on screen whenever it was longer than the default session.
+            root.switchSession("agent:main:ai-flyout");
             root.reloadSoon();   // burst-reload: the terminal's last turn may still be flushing to SQLite
         }
         function widen(): void  { root.panelWidth = (root.panelWidth >= 620 ? 480 : 620) }
@@ -485,8 +492,9 @@ ShellRoot {
 
     // A restorable/persistable chat key: not a cron/run/hook/node/probe/test
     // session. Mirrors the bridge's isChatSession() so the flyout never restores
-    // or saves a session that isn't a real conversation. The throwaway
-    // flyout-<ts> keys ARE valid (the bridge pins them back to the default).
+    // or saves a session that isn't a real conversation. `flyout-<ts>` keys ARE
+    // valid: since the bridge stopped pinning them they are ordinary sessions,
+    // with their own history and their own row in the drawer.
     function isChatKey(key) {
         if (!key || !key.length) return false;
         if (/:cron:|:run:|:hook:|:node:/.test(key)) return false;
@@ -524,6 +532,10 @@ ShellRoot {
             if (xhr.readyState !== XMLHttpRequest.DONE || xhr.status !== 200) return;
             try {
                 var d = JSON.parse(xhr.responseText);
+                // A reply for a session we have since left must never be applied:
+                // /history is async, and a slow response for the old chat would
+                // otherwise overwrite the one now on screen.
+                if (key !== root.currentSession) return;
                 // Build the list first, then diff against what's already shown —
                 // only rebuild the model if it actually changed. The live poll
                 // fires loadHistory every few seconds; without this diff every
@@ -549,9 +561,12 @@ ShellRoot {
                 // that's why the question AND the prior reply vanished. So bail while
                 // a turn is in flight, and never shrink: only adopt the store when it
                 // has caught up (>= what we show). A genuine session SWITCH clears the
-                // model first, so count 0 there still loads fine. EXCEPT when we're
-                // restoring the full transcript after a reload (see above).
-                if (root.busy && !restoring) return;
+                // model first (see switchSession/newChat), so count 0 there still
+                // loads fine. EXCEPT when we're restoring the full transcript after a
+                // reload (see above) — or when the model is EMPTY, where there is no
+                // optimistic state to protect and bailing would leave a switch made
+                // mid-turn staring at a blank panel.
+                if (root.busy && !restoring && chatModel.count > 0) return;
                 if (next.length < chatModel.count) return;
                 var changed = (next.length !== chatModel.count);
                 if (!changed) {
@@ -596,6 +611,20 @@ ShellRoot {
     function switchSession(key) {
         root.currentSession = key;
         root.sessionsOpen = false;
+        // Drop the outgoing transcript BEFORE loading the new one. loadHistory()
+        // deliberately never shrinks the model (that guard is what stops a lagging
+        // store from eating an in-flight turn), so without this clear a switch to
+        // any chat SHORTER than the one on screen was a silent no-op: the header
+        // moved, the transcript didn't, and the next send went to the new session
+        // while you were reading the old one's text. `ai-flyout` holds ~2600
+        // messages, so in practice that was every click in the drawer.
+        chatModel.clear();
+        // A turn still streaming belongs to the session we just left, and its row
+        // index means nothing against this model. Detach it so its deltas (and the
+        // onExited fallback text) can't land on a row of the transcript we're about
+        // to show. The turn still completes and flushes to the store, so switching
+        // back shows it in full.
+        root.curIdx = -1;
         // A deliberate switch should land on the newest message.
         if (typeof list !== "undefined") list.stickToBottom = true;
         root.loadHistory(key);
@@ -606,9 +635,16 @@ ShellRoot {
         }
     }
 
+    // A REAL new session: `agent:main:flyout-<ts>` is created on demand by the
+    // gateway on the first turn (`openclaw acp` without --require-existing), the
+    // bridge no longer coerces it back to the default, and it shows up in the
+    // drawer once it has a message — so this is the way back to it, alongside the
+    // on-disk lastSession that reopens it after a relaunch.
     function newChat() {
         root.currentSession = "agent:main:flyout-" + Date.now();
         chatModel.clear();
+        // Detach any still-streaming turn — it belongs to the session we just left.
+        root.curIdx = -1;
         root.sessionsOpen = false;
         stateAdapter.lastSession = root.currentSession;
         stateFile.writeAdapter();
