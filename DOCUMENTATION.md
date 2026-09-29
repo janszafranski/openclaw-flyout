@@ -150,6 +150,41 @@ have rounded corners. Header/footer strips and the scallop fillets are **fully
 opaque black** on purpose — at the body's ~80% alpha the desktop behind bled through
 as grey lines/curves. If you change `gaps_out`, match `edgeGap` in `shell.qml`.
 
+## 10. The keyboard claim — the "typing in the flyout opened the app launcher" fix
+
+The panel takes keyboard focus **on demand** (`WlrKeyboardFocus.OnDemand`): it gets the
+keyboard when you click into it, and never steals it just by being open. That is the correct
+setting, and it is still what the panel does.
+
+What it collides with is a desktop feature that assumes "no windows on this workspace" means
+"nobody is typing anywhere": the omarchy-launcher's *type-to-open* binds, which arm `a`–`z` and
+`0`–`9` while the workspace is bare so a plain letter opens the app launcher. A layer-shell
+panel is not a window, so the workspace still counted **zero** with this flyout open over it —
+and every character typed into the chat box also fired a bind, opening the launcher, which then
+took the keyboard and the rest of the sentence.
+
+Neither side could fix this alone. Hyprland's Lua API can report a layer's interactivity
+(`none` / `exclusive` / `on_demand`) but offers no way to ask *which* surface currently holds
+the keyboard, so the gate cannot tell an on-demand panel that has been clicked into from one
+sitting idle — and treating every on-demand panel as "busy" would have disabled type-to-open
+permanently, since this flyout is pinned open all day.
+
+So the panel that holds the keyboard says so, in a file:
+
+```
+$XDG_RUNTIME_DIR/omarchy-launcher.kb-claim    our layer namespace, or empty
+```
+
+`kbClaimProbe` in `shell.qml` watches `Window.active` — true exactly while the compositor has
+handed this surface the keyboard, driven by `wl_keyboard.enter`/`leave` — and writes or blanks
+the claim through `kbClaimFile`. The gate honours a claim only while a layer with that namespace
+is actually mapped, so dying while focused cannot leave type-to-open switched off for the rest
+of the session.
+
+The other end lives in `~/.config/hypr/hyprland.lua`, in the `>>> type-to-open >>>` block. The
+flyout has no dependency on it: with no launcher installed, the claim file is simply written and
+never read.
+
 ---
 
 ## File map

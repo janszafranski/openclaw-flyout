@@ -11,6 +11,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Window        // Window.active — see the keyboard-claim block
 import Quickshell
 import Quickshell.Wayland
 import Quickshell.Io
@@ -225,6 +226,37 @@ ShellRoot {
             root.loadHistory(root.currentSession);
         }
         Component.onCompleted: reload()
+    }
+
+    // --- keyboard claim (type-to-open interlock) ---------------------------
+    // The desktop "type-to-open" binds in hyprland.lua arm the whole alphabet whenever the
+    // visible workspace is bare, so a plain letter opens the app launcher with that letter
+    // already in its search box.
+    //
+    // A layer-shell panel is not a window, so the workspace still counts ZERO windows while
+    // this flyout is open over it — the desktop still looks bare to those binds. With the
+    // flyout focused, every character typed into the chat box therefore ALSO fired a bind:
+    // the launcher opened, took the keyboard, and swallowed the rest of the sentence.
+    //
+    // `keyboardFocus: OnDemand` (see the PanelWindow below) is the right setting and is not
+    // the bug — Hyprland simply offers no way to ask "which layer surface currently holds the
+    // keyboard", so the gate on the other side cannot tell an on-demand panel that has been
+    // clicked into from one sitting idle. So the panel that holds the keyboard says so, in a
+    // file the gate reads:
+    //
+    //     $XDG_RUNTIME_DIR/omarchy-launcher.kb-claim   our layer namespace, or empty
+    //
+    // The claim is only honoured while a layer with that namespace is still mapped, so dying
+    // while focused cannot leave type-to-open switched off for the rest of the session.
+    readonly property string kbClaimNamespace: "openclaw-sidebar"
+    FileView {
+        id: kbClaimFile
+        path: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/omarchy-launcher.kb-claim"
+        watchChanges: false
+        atomicWrites: true    // the gate reads this file on the compositor's input path
+    }
+    function publishKbClaim(held) {
+        kbClaimFile.setText(held ? root.kbClaimNamespace + "\n" : "");
     }
 
     // --- launcher shortcuts (buttons under the input; right-click → Preferences) ---
@@ -690,7 +722,9 @@ ShellRoot {
         // stays click-through to the desktop.
         mask: Region { x: root.caeBar; y: 0; width: root.panelWidth; height: win.height }
 
-        WlrLayershell.namespace: "openclaw-sidebar"
+        // Bound, not a second literal: the type-to-open gate matches the claim file's
+        // contents against this namespace, so the two must not be able to drift apart.
+        WlrLayershell.namespace: root.kbClaimNamespace
         // Top layer. NOTE: WlrLayer.Bottom does NOT work here — a Bottom-layer
         // wlr-layer-shell surface with a non-zero exclusiveZone never maps under
         // Hyprland (zero geometry, invisible). So we stay on Top and keep the
@@ -701,6 +735,22 @@ ShellRoot {
         // 0.56.2's non-legacy parser anyway).
         WlrLayershell.layer: WlrLayer.Top
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
+
+        // Publish/retract the keyboard claim described next to `kbClaimFile` above.
+        // `Window.active` is true exactly while the compositor has handed this surface the
+        // keyboard — i.e. from the click that focuses the panel until focus moves away — which
+        // is precisely the window in which a keystroke belongs to the flyout and not to the
+        // desktop. It is driven by wl_keyboard.enter/leave, so it tracks on-demand focus the
+        // compositor's own Lua API can't see. Non-visual: zero size, no input region impact.
+        Item {
+            id: kbClaimProbe
+            width: 0; height: 0
+            readonly property bool held: win.visible && Window.active
+            onHeldChanged: root.publishKbClaim(held)
+            // The panel maps focused in some paths (and the file may be stale from a previous
+            // process that died focused), so state the current answer once at startup too.
+            Component.onCompleted: root.publishKbClaim(held)
+        }
 
         // Startup restack DISABLED — replaced by a Hyprland `order = -1` layerrule (see
         // install.sh / hyprland.lua). Caelestia's bar and its pop-out drawers are ONE
