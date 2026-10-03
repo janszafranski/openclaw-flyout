@@ -29,16 +29,20 @@ ShellRoot {
                                           // inset is needed — a non-zero value just paints a dead black
                                           // strip to the LEFT (the ~1cm gap bug). Keep at 0 on Top.
                                           // Drives implicitWidth / exclusiveZone / mask / bg margin.
-    property int  scallop: 18             // concave corner radius = Hyprland decoration:rounding
-    property int  edgeGap: 10             // = Hyprland general:gaps_out; the negative win.margins
+    // Compositor-specific geometry now comes from Platform (see Platform.qml). Both values
+    // are 0 off Hyprland: KWin neither insets layer surfaces nor rounds windows by default,
+    // so a negative margin would push the header off-screen and a fillet would carve a
+    // black notch out of nothing.
+    readonly property int scallop: Platform.scallop   // concave corner radius = compositor window rounding
+    readonly property int edgeGap: Platform.edgeGap   // compositor gap to cancel; the negative win.margins
                                           // that cancel the gap make win 2*edgeGap taller than the
                                           // screen, so bg.top sits edgeGap ABOVE the visible top and
                                           // bg.bottom edgeGap BELOW the visible bottom.
-    property int  scallopInset: 10        // fillet offset from bg's top/bottom edge. 10 (== edgeGap)
-                                          // lands the curves symmetrically: top strip 0-9px, bottom
-                                          // strip 1430-1439px, both exactly edgeGap from the true
-                                          // corners (confirmed good). LARGER = inward (top down /
-                                          // bottom up), smaller = outward. 18 sat top-low/bottom-high.
+    readonly property int scallopInset: root.edgeGap  // fillet offset from bg's top/bottom edge. Tracking
+                                          // edgeGap lands the curves symmetrically: with a 10px gap the
+                                          // top strip is 0-9px and the bottom 1430-1439px, both exactly
+                                          // edgeGap from the true corners (confirmed good). LARGER =
+                                          // inward (top down / bottom up), smaller = outward.
     property bool remapping: false        // startup restack: unmap→remap to jump above the bar
     property int  restackCount: 0
     property bool busy: false
@@ -134,8 +138,9 @@ ShellRoot {
     // "[attached: /abs/path]" lines — the agent has full filesystem access here, so
     // a path reference is all it needs to read the file with its own tools (no
     // bridge/protocol change, works for any file type or size). The 📎 button opens
-    // the native GTK file chooser (zenity, already present on this box); files can
-    // also be dropped straight onto the input area.
+    // the desktop's native file chooser (Platform resolves kdialog or zenity — the two
+    // XDG portal backends — by what is installed); files can also be dropped straight
+    // onto the input area.
     property var attachments: []          // array of absolute path strings
     function addAttachment(path) {
         var p = (path || "").trim();
@@ -160,21 +165,25 @@ ShellRoot {
         var i = s.lastIndexOf("/");
         return i >= 0 ? s.substring(i + 1) : s;
     }
-    // zenity prints the chosen path(s) to stdout; --multiple separates with "|".
+    // The picker prints the chosen path(s) to stdout. kdialog --separate-output puts one
+    // per line; zenity --multiple packs them onto one line separated by "|". Platform
+    // resolves which we got, and Platform.pickerSeparator says whether to split further —
+    // splitting on "|" unconditionally would corrupt a path that legitimately contains one.
     Process {
         id: pickerProc
-        command: ["sh", "-lc", "zenity --file-selection --multiple --title='Attach files' 2>/dev/null"]
+        command: Platform.pickerCommand
         stdout: SplitParser {
             splitMarker: "\n"
             onRead: function(seg) {
                 var line = (seg || "").trim();
                 if (line.length === 0) return;
-                var parts = line.split("|");
+                var parts = Platform.pickerSeparator.length ? line.split(Platform.pickerSeparator) : [line];
                 for (var i = 0; i < parts.length; i++) root.addAttachment(parts[i]);
             }
         }
     }
     function openPicker() {
+        if (!Platform.pickerCommand.length) return;   // nothing installed; drag-and-drop still works
         // force a false→true edge (Process.running is edge-triggered, see voiceProc)
         if (pickerProc.running) pickerProc.running = false;
         pickerProc.running = true;
@@ -248,6 +257,9 @@ ShellRoot {
     //
     // The claim is only honoured while a layer with that namespace is still mapped, so dying
     // while focused cannot leave type-to-open switched off for the rest of the session.
+    //
+    // This whole mechanism is omarchy/Hyprland-specific — nothing on Plasma reads the file.
+    // Platform.kbClaim gates it so we skip the write entirely rather than silently no-op.
     readonly property string kbClaimNamespace: "openclaw-sidebar"
     FileView {
         id: kbClaimFile
@@ -256,8 +268,43 @@ ShellRoot {
         atomicWrites: true    // the gate reads this file on the compositor's input path
     }
     function publishKbClaim(held) {
+        if (!Platform.kbClaim) return;
         kbClaimFile.setText(held ? root.kbClaimNamespace + "\n" : "");
     }
+
+    // --- panel state file (what the tray reads) ----------------------------
+    // The tray used to answer "is the flyout open?" by grepping `hyprctl layers` for our
+    // namespace. That is Hyprland-only, so off Hyprland the tray was dead weight: the icon
+    // never lit, the checkbox never synced, and "hide" never fired. It also could not tell
+    // "closed" from "not running at all", which matters because the header's ✕ calls
+    // Qt.quit() — after that the tray was sending IPC into the void with no way to notice.
+    //
+    // So the panel states its own condition, in a file any compositor's tray can read:
+    //
+    //     $XDG_RUNTIME_DIR/openclaw-flyout.state   {"state":"open"|"closed","pid":N,"ns":"..."}
+    //
+    // The pid is what makes the file trustworthy: a reader checks the process is alive, so
+    // a file left behind by a crash (or by a kill that skipped onDestruction) reads as
+    // "not running" rather than as a stale "open".
+    readonly property string statePath: Platform.runtimeDir + "/openclaw-flyout.state"
+    FileView {
+        id: panelStateFile
+        path: root.statePath
+        watchChanges: false
+        atomicWrites: true    // the tray polls this; never let it read a half-written file
+    }
+    function publishPanelState() {
+        panelStateFile.setText(JSON.stringify({
+            state: root.shown ? "open" : "closed",
+            pid: Quickshell.processId,
+            ns: root.kbClaimNamespace
+        }) + "\n");
+    }
+    onShownChanged: root.publishPanelState()
+    Component.onCompleted: root.publishPanelState()
+    // Clean exit (including the header's ✕ → Qt.quit()) removes the file, so the tray sees
+    // "not running" immediately instead of waiting to notice the pid is gone.
+    Component.onDestruction: Quickshell.execDetached(["rm", "-f", root.statePath])
 
     // --- launcher shortcuts (buttons under the input; right-click → Preferences) ---
     property var  shortcuts: []           // [{label, cmd}]  cmd runs via `sh -lc`
@@ -281,21 +328,38 @@ ShellRoot {
 
     // icons live next to this config; terminal:true draws the icon in a "console" box
     readonly property string iconDir: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")) + "/quickshell/openclaw-sidebar/icons/"
+    property bool seedPending: false     // seed deferred until Platform resolved the terminal
     function seedShortcuts() {
+        // The CLI entries below get BAKED INTO shortcuts.json, so seeding before Platform
+        // has resolved the terminal would persist the wrong one for good. Wait for it.
+        if (!Platform.ready) { root.seedPending = true; return; }
         // No native Linux Claude desktop app or `askgpt` binary exist → web app via xdg-open
         // (respects the Floorp default) and tgpt (free, no key) for the GPT CLI.
+        var term = Platform.terminalPrefix;   // e.g. "konsole -e " / "kitty " / "" if none
         root.shortcuts = [
             // GUIs first, then CLIs
             { "label": "Claude GUI",  "cmd": "xdg-open https://claude.ai",   "icon": iconDir + "claude.svg", "terminal": false },
             { "label": "ChatGPT GUI", "cmd": "xdg-open https://chatgpt.com", "icon": iconDir + "openai.svg", "terminal": false },
             { "label": "Jan GUI",     "cmd": "jan",                          "icon": iconDir + "jan.png",    "terminal": false },
-            { "label": "NotebookLM",  "cmd": "xdg-open https://notebooklm.google.com", "icon": iconDir + "gemini.svg", "terminal": false },
-            // `claude+` = Jan's fish alias; expand it here since the launcher runs via sh, not fish.
-            { "label": "Claude CLI",  "cmd": "kitty claude --allow-dangerously-skip-permissions --permission-mode bypassPermissions", "icon": iconDir + "claude.svg", "terminal": true },
-            { "label": "AskGPT CLI",  "cmd": "kitty tgpt -i",                "icon": iconDir + "openai.svg", "terminal": true },
-            { "label": "Jan CLI",     "cmd": "kitty fish -C 'jan-cli --help'", "icon": iconDir + "jan.png",  "terminal": true }
+            { "label": "NotebookLM",  "cmd": "xdg-open https://notebooklm.google.com", "icon": iconDir + "gemini.svg", "terminal": false }
         ];
+        // Only seed the terminal entries if there IS a terminal — a button that runs
+        // ` claude …` with an empty prefix would just fail silently on click.
+        if (term.length) {
+            // `claude+` = Jan's fish alias; expand it here since the launcher runs via sh, not fish.
+            root.shortcuts = root.shortcuts.concat([
+                { "label": "Claude CLI",  "cmd": term + "claude --allow-dangerously-skip-permissions --permission-mode bypassPermissions", "icon": iconDir + "claude.svg", "terminal": true },
+                { "label": "AskGPT CLI",  "cmd": term + "tgpt -i",                "icon": iconDir + "openai.svg", "terminal": true },
+                { "label": "Jan CLI",     "cmd": term + "fish -C 'jan-cli --help'", "icon": iconDir + "jan.png",  "terminal": true }
+            ]);
+        }
         root.saveShortcuts();
+    }
+    Connections {
+        target: Platform
+        function onReadyChanged() {
+            if (Platform.ready && root.seedPending) { root.seedPending = false; root.seedShortcuts(); }
+        }
     }
     function saveShortcuts() {
         scFile.setText(JSON.stringify({ "shortcuts": root.shortcuts }, null, 2));
@@ -709,13 +773,18 @@ ShellRoot {
         implicitWidth: root.caeBar + root.panelWidth + root.scallop
 
         anchors { left: true; top: true; bottom: true }
-        // Cancel Hyprland's gaps_out (10px). Hyprland insets anchored layer-shell
-        // surfaces by general:gaps_out, so the panel was placed at x=60 y=10 h=1420 —
-        // leaving a 10px wallpaper strip ABOVE, BELOW, and to the LEFT of the dark
-        // boxes (the "transparent layer showing past the boxes"). Negative margins on
-        // the three anchored edges pull the surface back flush to the screen edges.
-        // If gaps_out changes, match it here.
-        margins { top: -10; bottom: -10; left: -10 }
+        // Cancel the compositor's gap. Hyprland insets anchored layer-shell surfaces by
+        // general:gaps_out (10px on omarchy), so the panel was placed at x=60 y=10 h=1420 —
+        // leaving a 10px wallpaper strip ABOVE, BELOW, and to the LEFT of the dark boxes
+        // (the "transparent layer showing past the boxes"). Negative margins on the three
+        // anchored edges pull the surface back flush to the screen edges.
+        //
+        // KWin does NOT inset layer surfaces, and negative margins are not well defined in
+        // zwlr_layer_shell_v1 — applying them there would push the header strip off-screen
+        // to fix a gap that was never there. Platform.edgeGap is therefore 0 off Hyprland,
+        // which makes all three margins 0. Override it in platform.json if your compositor
+        // does inset, or if you changed gaps_out.
+        margins { top: -root.edgeGap; bottom: -root.edgeGap; left: -root.edgeGap }
         exclusiveZone: root.pinned ? root.caeBar + root.panelWidth : 0
         // input only over the real panel; the caeBar strip on the left stays click-through so
         // Caelestia's bar underneath keeps receiving clicks, and the overhang strip on the right
@@ -791,6 +860,9 @@ ShellRoot {
             // to the curve, so no wallpaper shows between the top strip and the arc.
             // Top `scallopInset` px = solid black filler; bottom `scallop` px = the arc.
             Canvas {
+                // Nothing to round when the compositor does not round windows (Plasma's
+                // default), and drawing one there carves a black notch out of bare desktop.
+                visible: root.scallop > 0
                 width: root.scallop; height: root.scallopInset + root.scallop
                 x: bg.width; y: 0
                 onPaint: {
@@ -807,6 +879,7 @@ ShellRoot {
             // Runs up to the panel's BOTTOM edge; top `scallop` px = arc, bottom
             // `scallopInset` px = solid filler covering the strip to the edge.
             Canvas {
+                visible: root.scallop > 0
                 width: root.scallop; height: root.scallopInset + root.scallop
                 x: bg.width; y: bg.height - (root.scallopInset + root.scallop)
                 onPaint: {
@@ -896,12 +969,22 @@ ShellRoot {
                         // ❯ (U+276F) matches the ❮ collapse chevron; pixelSize 13 keeps them the same visual size.
                         ToolButton {
                             text: "❯"
+                            // Terminal resolved by capability, not by name: alacritty is not
+                            // installed on a stock Plasma box, konsole is not installed on a
+                            // stock omarchy one. Platform knows which one exists AND how it
+                            // wants to be told what program to run (-e, or bare).
+                            enabled: Platform.terminal.length > 0
+                            opacity: enabled ? 1 : 0.4
                             onClicked: {
-                                Quickshell.execDetached(["alacritty", "--title", "OpenClaw", "-e",
-                                                         (Quickshell.env("HOME") || "") + "/.local/bin/openclaw-cli-chat.sh"]);
+                                var cmd = Platform.terminalCommand("OpenClaw",
+                                            [(Quickshell.env("HOME") || "") + "/.local/bin/openclaw-cli-chat.sh"]);
+                                if (!cmd.length) return;
+                                Quickshell.execDetached(cmd);
                                 root.shown = false;
                             }
-                            ToolTip.text: "Continue in terminal (CLI)"; ToolTip.visible: hovered
+                            ToolTip.text: enabled ? "Continue in terminal (CLI)"
+                                                  : "No terminal found — set \"terminal\" in platform.json"
+                            ToolTip.visible: hovered
                             contentItem: Label { text: parent.text; color: root.colSubtle; font.pixelSize: 13; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
                             background: Rectangle { color: parent.hovered ? root.colBorder : "transparent"; radius: 6 }
                         }
@@ -1613,7 +1696,7 @@ ShellRoot {
                         TextField {
                             id: newCmd
                             Layout.fillWidth: true
-                            placeholderText: "Command (e.g. kitty btop)"
+                            placeholderText: "Command (e.g. " + (Platform.terminalPrefix || "") + "btop)"
                             placeholderTextColor: root.colSubtle
                             color: root.colText; font.pixelSize: 13
                             background: Rectangle { radius: 8; color: root.colInputBg; border.color: newCmd.activeFocus ? root.colAccent : root.colBorder; border.width: 1 }

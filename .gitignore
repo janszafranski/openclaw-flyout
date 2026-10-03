@@ -1,5 +1,6 @@
 # user-generated / runtime
 shortcuts.json
+platform.json
 *.log
 
 # build / packaging artifacts

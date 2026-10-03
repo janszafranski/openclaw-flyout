@@ -1,0 +1,36 @@
+{
+  "_README": [
+    "Optional. Copy to platform.json (same directory) to override what Platform.qml",
+    "detects from the running session. Every key is optional — omit a key to keep the",
+    "auto-detected value. The file is watched, so edits apply without restarting the panel.",
+    "",
+    "edgeGap   int   px of compositor gap to cancel with negative layer-shell margins.",
+    "                Hyprland insets anchored layer surfaces by general:gaps_out (10 on",
+    "                omarchy); KWin does not inset at all. Default: 10 on Hyprland, else 0.",
+    "                Set this if you changed gaps_out, or if your compositor also insets.",
+    "scallop   int   radius of the concave corner fillets that round the desktop next to",
+    "                the panel. Must equal your compositor's window rounding or it carves",
+    "                black notches out of nothing. 0 disables the fillets.",
+    "                Default: 18 on Hyprland (decoration:rounding), else 0.",
+    "kbClaim   bool  write $XDG_RUNTIME_DIR/omarchy-launcher.kb-claim while the panel holds",
+    "                the keyboard. Only omarchy's type-to-open binds read it.",
+    "                Default: true on Hyprland, else false.",
+    "terminal  str   terminal binary for the CLI hand-off (the header's arrow) and for",
+    "                newly-seeded launcher shortcuts. Default: $TERMINAL, else the first of",
+    "                konsole/alacritty/kitty/foot/ghostty/wezterm/xterm on PATH (konsole",
+    "                first under Plasma, alacritty first elsewhere). Known argument",
+    "                conventions live in Platform.qml's terminalSpecs; an unknown terminal",
+    "                is invoked with -e.",
+    "picker    str   file picker for the attachment button: \"kdialog\" or \"zenity\".",
+    "                Default: kdialog first under Plasma, zenity first elsewhere. These are",
+    "                the two XDG desktop portal backends, so you get the portal's own dialog.",
+    "pickerCommand str  full shell command run instead of `picker`, for anything else. It",
+    "                must print the chosen absolute paths to stdout, one per line."
+  ],
+
+  "edgeGap": 10,
+  "scallop": 18,
+  "kbClaim": true,
+  "terminal": "alacritty",
+  "picker": "zenity"
+}

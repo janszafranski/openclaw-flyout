@@ -15,10 +15,25 @@ rm -f "$HOME/.local/bin/openclaw-ai-bridge.js" \
       "$HOME/.local/bin/openclaw-cli-chat.sh" \
       "$HOME/.local/bin/openclaw-dashboard.sh" \
       "$HOME/.config/systemd/user/openclaw-ai-bridge.service"
-# Leave shortcuts.json in place (user data); remove the deployed panel + icons.
+# Leave shortcuts.json and platform.json in place (user data); remove the panel + icons.
 rm -rf "$HOME/.config/quickshell/openclaw-sidebar"
-rm -f "$HOME/.config/autostart/openclaw-sidebar.desktop"
+rm -f "$HOME/.config/autostart/openclaw-sidebar.desktop" \
+      "$HOME/.config/autostart/openclaw-flyout-tray.desktop" \
+      "$HOME/.local/share/applications/openclaw-flyout-toggle.desktop" \
+      "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/openclaw-flyout.state"
 command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload || true
+
+# Plasma: drop the global shortcut we registered, then make kglobalaccel forget it.
+for c in kwriteconfig6 kwriteconfig5; do
+  command -v "$c" >/dev/null 2>&1 || continue
+  log "Removing the Plasma global shortcut"
+  "$c" --file kglobalshortcutsrc --group "openclaw-flyout-toggle.desktop" --delete-group 2>/dev/null || true
+  for q in qdbus6 qdbus qdbus-qt6 qdbus-qt5; do
+    command -v "$q" >/dev/null 2>&1 || continue
+    "$q" org.kde.kglobalaccel /kglobalaccel org.kde.KGlobalAccel.reloadConfiguration >/dev/null 2>&1 && break
+  done
+  break
+done
 
 LUA="$HOME/.config/hypr/hyprland.lua"
 if [[ -f "$LUA" ]] && grep -qF "openclaw-flyout" "$LUA"; then

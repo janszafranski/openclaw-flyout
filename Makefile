@@ -23,3 +23,5 @@ uninstall:
 check:
 	@command -v node >/dev/null 2>&1 && node --check bin/openclaw-ai-bridge.js && echo "bridge: OK" || echo "bridge: node not found, skipped"
 	@command -v bash >/dev/null 2>&1 && bash -n install.sh && bash -n uninstall.sh && bash -n bin/openclaw-cli-chat.sh && echo "scripts: OK" || echo "scripts: bash not found, skipped"
+	@command -v python3 >/dev/null 2>&1 && python3 -m py_compile tray/openclaw-flyout-tray && echo "tray: OK" || echo "tray: python3 not found, skipped"
+	@command -v qmllint >/dev/null 2>&1 && qmllint -I /usr/lib/qt6/qml quickshell/openclaw-sidebar/Platform.qml && echo "panel: OK" || echo "panel: qmllint not found, skipped"

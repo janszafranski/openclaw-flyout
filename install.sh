@@ -3,9 +3,13 @@
 # (qs -c openclaw-sidebar, Super+O) that chats with your OpenClaw agent via a
 # local OpenAI-compatible bridge (127.0.0.1:8787). Run as your normal user.
 #
+# Works on Hyprland and on KDE Plasma (Wayland) — both compositors implement
+# zwlr_layer_shell_v1, which is all the panel needs. X11 is not supported.
+#
 # Layout consumed (this repo):
 #   bin/openclaw-ai-bridge.js  bin/openclaw-cli-chat.sh  bin/openclaw-dashboard.sh
-#   quickshell/openclaw-sidebar/   (shell.qml + icons/ + shortcuts.json.example)
+#   quickshell/openclaw-sidebar/   (shell.qml + Platform.qml + icons/
+#                                   + shortcuts.json.example + platform.json.example)
 #   systemd/openclaw-ai-bridge.service
 set -euo pipefail
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -53,7 +57,14 @@ if [[ -f "$SELF/tray/openclaw-flyout-tray" ]]; then
 for p in /proc/[0-9]*/cmdline; do
   if tr '\0' ' ' < "\$p" 2>/dev/null | grep -q 'openclaw-flyout-tray'; then exit 0; fi
 done
-export WAYLAND_DISPLAY="\${WAYLAND_DISPLAY:-wayland-1}"
+# Discover the Wayland socket — quickshell's IPC matches instances by display, and a
+# hardcoded literal is wrong on most systems and on any second session.
+if [ -z "\${WAYLAND_DISPLAY:-}" ]; then
+  for s in "\${XDG_RUNTIME_DIR:-/run/user/\$(id -u)}"/wayland-[0-9]*; do
+    [ -S "\$s" ] && { WAYLAND_DISPLAY="\${s##*/}"; break; }
+  done
+fi
+export WAYLAND_DISPLAY="\${WAYLAND_DISPLAY:-}"
 setsid "$TRAY_DIR/openclaw-flyout-tray" >/tmp/openclaw-tray.log 2>&1 &
 EOF
 fi
@@ -103,7 +114,9 @@ EOF
     warn "  bind = SUPER, O, exec, qs -c openclaw-sidebar ipc call sidebar toggle"
   fi
 else
-  # KDE / other: XDG autostart for the panel + a note for the toggle shortcut
+  # KDE / other: XDG autostart for the panel (+ the tray) and, on Plasma, a real
+  # Meta+O global shortcut. The installer installs; it does not hand the user a
+  # to-do list.
   install -Dm644 /dev/stdin "$HOME/.config/autostart/openclaw-sidebar.desktop" <<EOF
 [Desktop Entry]
 Type=Application
@@ -113,8 +126,71 @@ X-GNOME-Autostart-enabled=true
 NoDisplay=true
 EOF
   log "Added XDG autostart for the panel"
-  warn "To bind Super+O: System Settings → Shortcuts → Add Command:"
-  warn "  qs -c openclaw-sidebar ipc call sidebar toggle"
+  if [[ -x "$HOME/.local/bin/start-openclaw-tray.sh" ]]; then
+    install -Dm644 /dev/stdin "$HOME/.config/autostart/openclaw-flyout-tray.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=OpenClaw flyout tray
+Exec=bash $HOME/.local/bin/start-openclaw-tray.sh
+X-GNOME-Autostart-enabled=true
+NoDisplay=true
+EOF
+    log "Added XDG autostart for the tray applet"
+  fi
+
+  if [[ "$DE" == kde ]]; then
+    # kglobalaccel keys shortcuts by DESKTOP FILE, so the toggle needs its own entry in
+    # an applications dir — the autostart entry above cannot carry the binding (it would
+    # also relaunch the panel on every login instead of toggling).
+    TOGGLE_DESKTOP="openclaw-flyout-toggle.desktop"
+    install -Dm644 /dev/stdin "$HOME/.local/share/applications/$TOGGLE_DESKTOP" <<EOF
+[Desktop Entry]
+Type=Application
+Name=OpenClaw flyout
+GenericName=Toggle the OpenClaw AI flyout
+Comment=Show or hide the OpenClaw chat panel
+Exec=qs -c openclaw-sidebar ipc call sidebar toggle
+Icon=utilities-terminal
+Terminal=false
+NoDisplay=true
+X-KDE-GlobalAccel-CommandShortcut=true
+EOF
+    command -v update-desktop-database >/dev/null 2>&1 \
+      && update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+
+    # The value is "shortcut,default,friendly name" — kglobalaccel parses all three, and
+    # an entry missing the trailing name shows up blank in System Settings.
+    KWRITE=""; for c in kwriteconfig6 kwriteconfig5; do
+      command -v "$c" >/dev/null 2>&1 && { KWRITE="$c"; break; }
+    done
+    if [[ -n "$KWRITE" ]]; then
+      log "Registering the Meta+O global shortcut with kglobalaccel ($KWRITE)"
+      "$KWRITE" --file kglobalshortcutsrc --group "$TOGGLE_DESKTOP" \
+                --key "_k_friendly_name" "OpenClaw flyout"
+      "$KWRITE" --file kglobalshortcutsrc --group "$TOGGLE_DESKTOP" \
+                --key "_launch" "Meta+O,none,OpenClaw flyout"
+      # kglobalaccel caches kglobalshortcutsrc, so the new bind is inert until it rereads.
+      RELOADED=0
+      for q in qdbus6 qdbus qdbus-qt6 qdbus-qt5; do
+        command -v "$q" >/dev/null 2>&1 || continue
+        "$q" org.kde.kglobalaccel /kglobalaccel org.kde.KGlobalAccel.reloadConfiguration \
+          >/dev/null 2>&1 && { RELOADED=1; break; }
+      done
+      if [[ "$RELOADED" == 1 ]]; then
+        log "Meta+O is bound now (System Settings → Shortcuts → OpenClaw flyout)"
+      else
+        warn "Bound Meta+O in kglobalshortcutsrc, but could not make kglobalaccel reread it."
+        warn "It will be live after your next login (or: systemctl --user restart plasma-kglobalaccel)."
+      fi
+    else
+      warn "Neither kwriteconfig6 nor kwriteconfig5 found — cannot register the shortcut."
+      warn "Bind it by hand: System Settings → Shortcuts → Add Command:"
+      warn "  qs -c openclaw-sidebar ipc call sidebar toggle"
+    fi
+  else
+    warn "Unknown desktop — bind the toggle to a key yourself:"
+    warn "  qs -c openclaw-sidebar ipc call sidebar toggle"
+  fi
 fi
 
 command -v qs >/dev/null 2>&1 && { log "Launching the panel"; setsid -f qs -c openclaw-sidebar >/dev/null 2>&1 || true; }

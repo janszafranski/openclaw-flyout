@@ -8,12 +8,20 @@ toggles the flyout via its Quickshell IPC. The icon is FILLED white when the
 flyout is open and an OUTLINE when closed.
 
 Runs as its own GTK3 + Ayatana AppIndicator process (mirrors the shakefree-mouse
-tray). No system files touched — upgrade-proof.
+tray). No system files touched — upgrade-proof. Works on any compositor with an
+SNI host: nothing in here is Hyprland-specific.
 
-State detection: the flyout maps a layer-shell surface named "openclaw-sidebar";
-it is present in `hyprctl layers` only while the flyout is shown. We poll that.
+State detection: the flyout writes its own condition to
+$XDG_RUNTIME_DIR/openclaw-flyout.state (see the panel-state block in shell.qml).
+This used to grep `hyprctl layers` for the flyout's layer-surface namespace,
+which made the whole tray dead weight off Hyprland — no hyprctl meant
+flyout_open() was permanently False, so the icon never lit, the checkbox never
+synced and "hide" never fired. The state file also distinguishes "closed" from
+"not running", which `hyprctl layers` could not: the flyout's ✕ button calls
+Qt.quit(), and the tray used to go on sending IPC into the void afterwards with
+no way to notice. Now it offers to start the panel instead.
 """
-import os, signal, subprocess, sys
+import json, os, signal, subprocess, sys
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
@@ -25,32 +33,86 @@ ICONDIR  = os.path.join(SELF_DIR, "icons")
 ICON_ON, ICON_OFF = "openclaw-ai-on", "openclaw-ai-off"
 SIDEBAR_NS = "openclaw-sidebar"
 
-# The flyout runs on wayland-1; qs IPC needs WAYLAND_DISPLAY set to find it.
-ENV = dict(os.environ)
-ENV.setdefault("WAYLAND_DISPLAY", "wayland-1")
+
+def _runtime_dir():
+    return os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
 
 
-def _hypr_sig():
-    """Newest Hyprland instance signature (for hyprctl), or '' if none."""
-    d = f"/run/user/{os.getuid()}/hypr"
+def _wayland_display():
+    """The session's Wayland socket.
+
+    Never hardcode this: it is wayland-0 on most systems, wayland-1 on some, and
+    anything at all on a second session. quickshell's `ipc call` matches instances BY
+    WAYLAND DISPLAY, so a wrong value here makes every toggle a silent no-op (rc 0).
+    Discover it by looking for an actual socket in the runtime dir.
+    """
+    disp = os.environ.get("WAYLAND_DISPLAY")
+    if disp:
+        return disp
+    rd = _runtime_dir()
     try:
-        sigs = sorted(os.listdir(d), key=lambda s: os.path.getmtime(os.path.join(d, s)))
-        return sigs[-1] if sigs else ""
+        socks = sorted(n for n in os.listdir(rd)
+                       if n.startswith("wayland-") and not n.endswith(".lock"))
+    except OSError:
+        socks = []
+    for name in socks:
+        try:
+            import stat
+            if stat.S_ISSOCK(os.stat(os.path.join(rd, name)).st_mode):
+                return name
+        except OSError:
+            continue
+    return ""
+
+
+ENV = dict(os.environ)
+_DISP = _wayland_display()
+if _DISP:
+    ENV["WAYLAND_DISPLAY"] = _DISP
+
+STATE_PATH = os.path.join(_runtime_dir(), "openclaw-flyout.state")
+
+
+def read_state():
+    """(running, open) from the panel's state file.
+
+    The pid in the file is what makes it trustworthy. A panel that is SIGKILLed — or
+    killed any way that skips its Component.onDestruction — leaves the file behind, so
+    presence alone would read as a stale "open" forever. Checking the process is alive
+    turns that into an honest "not running".
+    """
+    try:
+        with open(STATE_PATH) as fh:
+            st = json.load(fh)
     except Exception:
-        return ""
+        return (False, False)
+    pid = st.get("pid")
+    try:
+        os.kill(int(pid), 0)          # signal 0: existence check, changes nothing
+    except (OSError, TypeError, ValueError):
+        return (False, False)
+    return (True, st.get("state") == "open")
+
+
+def flyout_running():
+    return read_state()[0]
 
 
 def flyout_open():
-    """True if the flyout's layer surface is currently mapped."""
-    env = dict(ENV); sig = _hypr_sig()
-    if sig:
-        env["HYPRLAND_INSTANCE_SIGNATURE"] = sig
+    running, is_open = read_state()
+    return running and is_open
+
+
+def start_flyout():
+    """Launch the panel. Prefers the installed launch guard, which no-ops if one is
+    already running, so a stale state file can never give us two overlapping panels."""
+    guard = os.path.join(HOME, ".local/bin/start-openclaw-sidebar.sh")
+    cmd = ["bash", guard] if os.path.exists(guard) else ["qs", "-c", "openclaw-sidebar"]
     try:
-        out = subprocess.run(["hyprctl", "layers"], env=env,
-                             capture_output=True, text=True, timeout=3).stdout
-        return SIDEBAR_NS in out
+        subprocess.Popen(cmd, env=ENV, start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
-        return False
+        pass
 
 
 def ipc(fn):
@@ -71,7 +133,13 @@ def ipc(fn):
 
 def set_flyout(want_open):
     """Drive the flyout to the requested state, avoiding the broken show()."""
-    is_open = flyout_open()
+    running, is_open = read_state()
+    if not running:
+        # Nothing to talk to — the panel was quit (the ✕ button calls Qt.quit()) or has
+        # not started yet. Launching it IS "open"; it maps shown.
+        if want_open:
+            start_flyout()
+        return
     if want_open == is_open:
         return
     if want_open:
@@ -112,17 +180,22 @@ class Tray:
         # Drive to the requested state (open/close), not a blind toggle,
         # so the checkbox and the flyout can't drift out of sync.
         set_flyout(item.get_active())
+        # A launch takes longer to show up in the state file than an IPC toggle does.
         GLib.timeout_add(400, self.refresh)
+        GLib.timeout_add(2500, self.refresh)
 
     def refresh(self):
-        on = flyout_open()
+        running, on = read_state()
         if on != self._last:
             self.ind.set_icon_full(ICON_ON if on else ICON_OFF,
                                    "AI flyout " + ("open" if on else "closed"))
             self._last = on
         self._syncing = True
         self.item_toggle.set_active(on)
-        self.item_toggle.set_label("Hide AI flyout" if on else "Show AI flyout")
+        if not running:
+            self.item_toggle.set_label("Start AI flyout")
+        else:
+            self.item_toggle.set_label("Hide AI flyout" if on else "Show AI flyout")
         self._syncing = False
         return True
 
