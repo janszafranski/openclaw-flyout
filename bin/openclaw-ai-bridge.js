@@ -6,9 +6,11 @@
  * side panel (and any generic OpenAI client) talk to a local OpenClaw agent.
  *
  * It is also the flyout's AGENT REGISTRY: the same three endpoints serve every
- * bot the panel can talk to (OpenClaw, Claude Code, LM Studio, LM Studio Bionic,
- * Jan, Ollama, llama.cpp, vLLM, and the hosted APIs) by taking an `agent` id.
- * All endpoint/key/CLI knowledge stays here — see "agent registry" below.
+ * bot the panel can talk to — OpenClaw, the coding-agent CLIs on this machine
+ * (Claude Code, Codex, opencode, Gemini CLI, Aider), the local model runtimes
+ * (LM Studio, LM Studio Bionic, Jan, Ollama, llama.cpp, vLLM, …) and the hosted
+ * APIs — by taking an `agent` id. All endpoint/key/CLI knowledge stays here;
+ * the panel never sees a URL or a key. See "agent registry" below.
  *
  * Endpoints (127.0.0.1):
  *   POST /v1/chat/completions  OpenAI-compatible. Streams the chosen agent's reply
@@ -474,6 +476,15 @@ function isChatSession(key) {
 //   claude-cli  Claude Code on THIS machine, driven headless through
 //               `claude -p --output-format stream-json`. Real tools, real
 //               resumable sessions, and no API key: it uses your existing login.
+//   cli         the same idea for every other coding-agent CLI — Codex,
+//               opencode, Gemini CLI, Aider. `args`/`resumeArgs` say how to
+//               invoke it, `stream` picks the line-parser, and a CLI with no
+//               event format at all just streams its stdout (`"text"`). Like
+//               Claude Code these carry no key: they reuse the login you
+//               already did in a terminal.
+//
+// Not every agent belongs in every picker, so `agentsPublic` hides the ones that
+// aren't yours rather than the ones that are merely down — see hiddenFromPicker.
 //
 // Only OpenClaw has a transcript database of its own. For every other agent the
 // bridge keeps the conversation in a small JSONL store (`chatStore` below) and
@@ -532,6 +543,77 @@ const BUILTIN_AGENTS = [
     // session, so the terminal picks up the very same conversation.
     terminalCmd: 'claude',
     terminalResumeCmd: 'claude --resume {cliSession}',
+  },
+  // ---- the other coding-agent CLIs on this machine. Same deal as Claude Code:
+  // real tools, their own resumable sessions, and no key in this file — each one
+  // reuses the login you already did in a terminal. They are hidden from the
+  // picker unless their binary is actually installed.
+  {
+    id: 'codex',
+    label: 'Codex CLI',
+    kind: 'cli',
+    stream: 'codex',
+    accent: '#cdd6f4',
+    icon: 'openai.svg',
+    bin: 'codex',
+    // `-` = read the prompt from stdin. read-only sandbox for the same reason
+    // Claude Code ships read-only: anything local that reaches the bridge can
+    // drive this. Widen with `sandbox` in agents.json once JAN-15 is in.
+    args: ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'read-only', '-'],
+    resumeArgs: ['exec', 'resume', '{session}', '--json', '--skip-git-repo-check', '--sandbox', 'read-only', '-'],
+    authFile: '~/.codex/auth.json',
+    apiKeyEnv: 'OPENAI_API_KEY',
+    authHint: 'Codex is installed but not signed in — run `codex login`.',
+    terminal: true,
+    terminalCmd: 'codex',
+    terminalResumeCmd: 'codex resume {cliSession}',
+  },
+  {
+    id: 'opencode',
+    label: 'opencode',
+    kind: 'cli',
+    stream: 'opencode',
+    accent: '#eba0ac',
+    icon: '',
+    bin: 'opencode',
+    // Prompt on stdin (verified: `opencode run --format json` with no message
+    // argument reads it). Text parts arrive whole rather than as token deltas,
+    // so the status ticker carries the wait and the reply lands in one piece.
+    args: ['run', '--format', 'json'],
+    resumeArgs: ['run', '--format', 'json', '-s', '{session}'],
+    terminal: true,
+    terminalCmd: 'opencode',
+    terminalResumeCmd: 'opencode --session {cliSession}',
+  },
+  {
+    id: 'gemini-cli',
+    label: 'Gemini CLI',
+    kind: 'cli',
+    stream: 'text', // no JSONL event mode; stdout is the reply
+    accent: '#89dceb',
+    icon: 'gemini.svg',
+    bin: 'gemini',
+    args: ['-p', '{prompt}'],
+    // No resume form: the CLI has no session id to carry, so each turn is fresh.
+    // The stored transcript still shows the whole conversation in the panel.
+    apiKeyEnv: 'GEMINI_API_KEY',
+    terminal: true,
+    terminalCmd: 'gemini',
+  },
+  {
+    id: 'aider',
+    label: 'Aider',
+    kind: 'cli',
+    stream: 'text',
+    accent: '#f5e0dc',
+    icon: '',
+    bin: 'aider',
+    // --no-auto-commits because a chat panel must not write git history behind
+    // your back; drop it in agents.json if you want Aider's usual behaviour.
+    args: ['--message', '{prompt}', '--no-pretty', '--no-stream', '--no-auto-commits', '--yes-always'],
+    hint: 'Aider works inside a repo — set `cwd` in agents.json.',
+    terminal: true,
+    terminalCmd: 'aider',
   },
   {
     id: 'lmstudio',
@@ -599,6 +681,55 @@ const BUILTIN_AGENTS = [
     model: '',
     hint: 'Start with `vllm serve <model>`.',
   },
+  // ---- the long tail of local runtimes. `optional` keeps these out of the
+  // picker until their port is up or you have chatted with them once, so the
+  // list stays as short as the machine it is running on.
+  {
+    id: 'gpt4all',
+    label: 'GPT4All',
+    kind: 'openai',
+    accent: '#a6e3a1',
+    icon: '',
+    baseUrl: 'http://127.0.0.1:4891/v1',
+    model: '',
+    optional: true,
+    hint: 'Enable Settings → Application → Local API Server.',
+  },
+  {
+    id: 'koboldcpp',
+    label: 'KoboldCpp',
+    kind: 'openai',
+    accent: '#f38ba8',
+    icon: '',
+    baseUrl: 'http://127.0.0.1:5001/v1',
+    model: '',
+    optional: true,
+    hint: 'KoboldCpp serves an OpenAI-compatible API on 5001 by default.',
+  },
+  {
+    id: 'textgen',
+    label: 'Text generation WebUI',
+    kind: 'openai',
+    accent: '#cba6f7',
+    icon: '',
+    baseUrl: 'http://127.0.0.1:5000/v1',
+    model: '',
+    optional: true,
+    hint: 'Start it with `--api`.',
+  },
+  {
+    // Shares llama.cpp's default port, so only one of the two can be up. Listed
+    // separately because it is a different server with different models.
+    id: 'localai',
+    label: 'LocalAI',
+    kind: 'openai',
+    accent: '#89b4fa',
+    icon: '',
+    baseUrl: 'http://127.0.0.1:8080/v1',
+    model: '',
+    optional: true,
+    hint: 'LocalAI and llama.cpp both default to port 8080 — only one can serve it.',
+  },
   // ---- hosted APIs. Each needs a key, and stays hidden from the picker until
   // one is present (env var, or keys.json). See `apiKeyFor`.
   {
@@ -661,6 +792,109 @@ const BUILTIN_AGENTS = [
     baseUrl: 'https://router.huggingface.co/v1',
     model: 'meta-llama/Llama-3.3-70B-Instruct',
     apiKeyEnv: 'HF_TOKEN',
+  },
+  // Every one of these is OpenAI-compatible, so they cost a registry entry and
+  // no code at all. All stay hidden until a key exists, which is why the list
+  // can be generous without making the picker longer for anyone.
+  {
+    id: 'xai',
+    label: 'Grok',
+    kind: 'openai',
+    accent: '#cdd6f4',
+    icon: '',
+    baseUrl: 'https://api.x.ai/v1',
+    model: 'grok-4',
+    apiKeyEnv: 'XAI_API_KEY',
+  },
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    kind: 'openai',
+    accent: '#89b4fa',
+    icon: '',
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-chat',
+    apiKeyEnv: 'DEEPSEEK_API_KEY',
+  },
+  {
+    id: 'mistral',
+    label: 'Mistral',
+    kind: 'openai',
+    accent: '#fab387',
+    icon: '',
+    baseUrl: 'https://api.mistral.ai/v1',
+    model: 'mistral-large-latest',
+    apiKeyEnv: 'MISTRAL_API_KEY',
+  },
+  {
+    id: 'qwen',
+    label: 'Qwen',
+    kind: 'openai',
+    accent: '#cba6f7',
+    icon: '',
+    baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
+    model: 'qwen-max',
+    apiKeyEnv: 'DASHSCOPE_API_KEY',
+  },
+  {
+    id: 'zai',
+    label: 'Z.ai (GLM)',
+    kind: 'openai',
+    accent: '#94e2d5',
+    icon: '',
+    baseUrl: 'https://api.z.ai/api/paas/v4',
+    model: 'glm-4.6',
+    apiKeyEnv: 'ZAI_API_KEY',
+  },
+  {
+    id: 'moonshot',
+    label: 'Kimi',
+    kind: 'openai',
+    accent: '#f5c2e7',
+    icon: '',
+    baseUrl: 'https://api.moonshot.ai/v1',
+    model: 'kimi-k2-turbo-preview',
+    apiKeyEnv: 'MOONSHOT_API_KEY',
+  },
+  {
+    id: 'cerebras',
+    label: 'Cerebras',
+    kind: 'openai',
+    accent: '#f38ba8',
+    icon: '',
+    baseUrl: 'https://api.cerebras.ai/v1',
+    model: 'llama-3.3-70b',
+    apiKeyEnv: 'CEREBRAS_API_KEY',
+  },
+  {
+    id: 'together',
+    label: 'Together',
+    kind: 'openai',
+    accent: '#b4befe',
+    icon: '',
+    baseUrl: 'https://api.together.xyz/v1',
+    model: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
+    apiKeyEnv: 'TOGETHER_API_KEY',
+  },
+  {
+    id: 'fireworks',
+    label: 'Fireworks',
+    kind: 'openai',
+    accent: '#f9e2af',
+    icon: '',
+    baseUrl: 'https://api.fireworks.ai/inference/v1',
+    model: 'accounts/fireworks/models/llama-v3p3-70b-instruct',
+    apiKeyEnv: 'FIREWORKS_API_KEY',
+  },
+  {
+    id: 'perplexity',
+    label: 'Perplexity',
+    kind: 'openai',
+    accent: '#89dceb',
+    icon: '',
+    baseUrl: 'https://api.perplexity.ai',
+    model: 'sonar-pro',
+    apiKeyEnv: 'PERPLEXITY_API_KEY',
   },
 ];
 
@@ -749,6 +983,14 @@ function binExists(bin) {
   return ok;
 }
 
+// Not cached: a CLI's auth file appears the moment you log in, and the picker
+// should notice on its next poll rather than after a bridge restart.
+function fileExists(p) {
+  if (!p) return false;
+  const abs = String(p).startsWith('~/') ? `${HOME}/${String(p).slice(2)}` : String(p);
+  try { fs.accessSync(abs); return true; } catch (_) { return false; }
+}
+
 // Can this agent answer right now? The picker greys out the ones that can't and
 // shows `reason`, so "nothing happens when I send" is never the failure mode.
 async function agentStatus(a) {
@@ -756,9 +998,15 @@ async function agentStatus(a) {
     return binExists('openclaw')
       ? { ready: true, reason: '' }
       : { ready: false, reason: "the 'openclaw' CLI is not on PATH" };
-  if (a.kind === 'claude-cli') {
-    const bin = a.bin || 'claude';
-    return binExists(bin) ? { ready: true, reason: '' } : { ready: false, reason: `'${bin}' is not on PATH` };
+  if (a.kind === 'claude-cli' || a.kind === 'cli') {
+    const bin = a.bin || (a.kind === 'claude-cli' ? 'claude' : a.id);
+    if (!binExists(bin)) return { ready: false, reason: `'${bin}' is not on PATH` };
+    // Installed is not signed in. Codex without a login answers a turn with a
+    // wall of 401 reconnect noise, so an agent may name the file its CLI writes
+    // at login and be greyed out with the actual fix until that file exists.
+    if (a.authFile && !fileExists(a.authFile) && !(a.apiKeyEnv && process.env[a.apiKeyEnv]))
+      return { ready: false, reason: a.authHint || `${a.label || bin} is installed but not signed in` };
+    return { ready: true, reason: '' };
   }
   const local = localEndpoint(a);
   if (local) {
@@ -775,16 +1023,34 @@ async function agentStatus(a) {
   return { ready: true, reason: '' };
 }
 
+// Should this agent stay out of the picker entirely? The rule throughout is the
+// difference between BROKEN and NOT YOURS. A thing you use that happens to be
+// down is worth a greyed row saying how to start it; a thing you have never had
+// is just noise, and the registry ships far more agents than any one person runs.
+function hiddenFromPicker(a, st) {
+  if (st.ready) return false;
+  if (a.kind === 'openclaw') return false;
+  // A CLI agent you have not installed. (Installed-but-signed-out still shows,
+  // greyed, because "run `codex login`" is a thing you can act on.)
+  if (a.kind === 'claude-cli' || a.kind === 'cli') {
+    return !binExists(a.bin || (a.kind === 'claude-cli' ? 'claude' : a.id));
+  }
+  // A hosted agent with no key isn't broken, it's unconfigured.
+  if (!localEndpoint(a)) return !apiKeyFor(a);
+  // `optional` marks the long tail of local runtimes (GPT4All, KoboldCpp, …):
+  // offered when their port is up or once you have actually chatted with them,
+  // and otherwise invisible. The handful of headline local apps are not marked,
+  // so they keep showing a greyed "start the server" row as before.
+  return !!a.optional && chatStore.list(a.id).length === 0;
+}
+
 // Panel-safe projection: no base URLs, no keys, no CLI flags.
 async function agentsPublic() {
   const list = agents();
   const out = [];
   for (const a of list) {
     const st = await agentStatus(a);
-    // A hosted agent with no key isn't "broken", it's unconfigured — hide it
-    // rather than filling the picker with rows the user can't use.
-    if (!st.ready && !localEndpoint(a) && a.kind !== 'openclaw' && a.kind !== 'claude-cli' && !apiKeyFor(a))
-      continue;
+    if (hiddenFromPicker(a, st)) continue;
     out.push({
       id: a.id,
       label: a.label || a.id,
@@ -1250,6 +1516,164 @@ function runClaudeCli(a, ref, message, onEvent) {
   });
 }
 
+// ---- generic coding-agent CLIs ---------------------------------------------
+// Claude Code was the first of these, but Codex, opencode, Gemini CLI and Aider
+// are the same animal: a headless one-shot invocation that takes a prompt and
+// streams a reply. Only two things actually differ — argv, and how the CLI
+// frames its output — so spawn/stdin/timeout/exit live once in `runGenericCli`
+// and each CLI contributes a short line-parser chosen by `a.stream`.
+//
+// A parser is fed already-parsed JSON objects (one per stdout line) and reports
+// through the same onEvent contract as every other adapter. It may also set
+// `ref.cliSession` (so the next turn resumes this conversation, and ↗ hands the
+// same thread to a terminal) and `ref.failed` (a message to surface if the turn
+// produces no visible text).
+
+function stripAnsi(s) {
+  // Plain-text CLIs still decorate a pipe. Order matters: the carriage-return
+  // pass runs first so that a spinner frame is dropped together with the colour
+  // codes inside it. (A redraw split across two writes can leave one frame
+  // behind — harmless, and much rarer than the whole-line case.)
+  return String(s)
+    .replace(/[^\n\r]*\r(?!\n)/g, '') // a line that got redrawn over: keep only the last take
+    .replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\)/g, '') // OSC (hyperlinks, title sets)
+    .replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, ''); // CSI (colour, cursor, erase)
+}
+
+// Most of these CLIs re-emit a block with its text grown rather than sending
+// deltas, so every parser funnels text through here: emit only what is new for
+// a given block id, and never re-emit a prefix already on screen.
+function incrementalEmitter(emit) {
+  const sent = new Map();
+  return (id, full) => {
+    const key = String(id || '_');
+    const text = String(full || '');
+    const prev = sent.get(key) || 0;
+    if (text.length <= prev) return;
+    sent.set(key, text.length);
+    emit(text.slice(prev));
+  };
+}
+
+const CLI_PARSERS = {
+  // Codex CLI: `codex exec --json`. Events are {type:"item.started|updated|
+  // completed", item:{id,type,...}} around a {type:"thread.started",thread_id}.
+  codex(onEvent, ref, emit) {
+    const think = thoughtTicker();
+    const push = incrementalEmitter(emit);
+    const announced = new Set();
+    return o => {
+      if (o.type === 'thread.started' && o.thread_id) { ref.cliSession = String(o.thread_id); return; }
+      // Codex retries transport errors ("Reconnecting... 2/5") as `error` events
+      // and keeps going, so these are only ever surfaced if the turn ends mute.
+      if (o.type === 'error' && o.message) { ref.failed = String(o.message); return; }
+      if (o.type === 'turn.failed') { ref.failed = (o.error && o.error.message) || 'the turn failed'; return; }
+      const it = o.item;
+      if (!it || !String(o.type || '').startsWith('item.')) return;
+      if (it.type === 'assistant_message') { think.reset(); push(it.id, it.text); }
+      else if (it.type === 'reasoning' && it.text) onEvent({ kind: 'status', text: think.push(it.text) });
+      else if (it.type === 'error' && it.message) ref.failed = String(it.message);
+      else if (o.type === 'item.started' && it.type) {
+        const what = it.type === 'command_execution' ? String(it.command || 'command') : String(it.type);
+        const tag = it.id + ':' + what;
+        if (!announced.has(tag)) { announced.add(tag); onEvent({ kind: 'status', text: '\u{2699} ' + what.slice(0, 120) }); }
+      }
+    };
+  },
+
+  // opencode: `opencode run --format json`. Every line carries sessionID and a
+  // `part`; text parts arrive whole rather than token-by-token, so the reply
+  // lands in one go after the status ticker has been running.
+  opencode(onEvent, ref, emit) {
+    const think = thoughtTicker();
+    const push = incrementalEmitter(emit);
+    const announced = new Set();
+    return o => {
+      if (o.sessionID && !ref.cliSession) ref.cliSession = String(o.sessionID);
+      if (o.type === 'error') { ref.failed = String((o.error && (o.error.message || o.error.name)) || o.message || 'opencode reported an error'); return; }
+      const p = o.part;
+      if (!p) return;
+      if (p.type === 'text' && typeof p.text === 'string') { think.reset(); push(p.id, p.text); }
+      else if (p.type === 'reasoning' && p.text) onEvent({ kind: 'status', text: think.push(p.text) });
+      else if (p.type === 'tool') {
+        const name = String(p.tool || 'tool');
+        if (!announced.has(p.id)) { announced.add(p.id); onEvent({ kind: 'status', text: '\u{2699} ' + name.slice(0, 120) }); }
+      }
+    };
+  },
+};
+
+function runGenericCli(a, ref, message, onEvent) {
+  return new Promise((resolve, reject) => {
+    const bin = a.bin || a.id;
+    const resuming = !!(ref.cliSession && Array.isArray(a.resumeArgs) && a.resumeArgs.length);
+    if (!ref.cliSession) ref.fresh = true;
+    const args = [];
+    let promptInArgv = false;
+    for (const raw of resuming ? a.resumeArgs : a.args || []) {
+      let s = String(raw).split('{session}').join(ref.cliSession || '');
+      // `{prompt}` means this CLI wants the prompt as an argument (Aider's
+      // --message, Gemini's -p). Without it the prompt goes on stdin, which is
+      // both safer around variadic flags and immune to ARG_MAX.
+      if (s.includes('{prompt}')) { s = s.split('{prompt}').join(message); promptInArgv = true; }
+      args.push(s);
+    }
+    if (Array.isArray(a.extraArgs)) args.push(...a.extraArgs.map(String));
+
+    let settled = false;
+    let streamed = 0;
+    let stderr = '';
+    const emit = text => { streamed += text.length; onEvent({ kind: 'content', text }); };
+    const parse = CLI_PARSERS[a.stream] ? CLI_PARSERS[a.stream](onEvent, ref, emit) : null;
+
+    const child = spawn(bin, args, {
+      cwd: a.cwd || HOME,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      // Force plain output: these CLIs otherwise decorate a pipe with colour and
+      // spinner frames that would land verbatim in the chat bubble.
+      env: { ...process.env, NO_COLOR: '1', TERM: 'dumb', CI: '1', ...(a.env || {}) },
+    });
+    const finish = (fn, arg) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { child.kill(); } catch (_) {}
+      fn(arg);
+    };
+    child.stdin.on('error', () => {});
+    try { child.stdin.end(promptInArgv ? '' : message); } catch (_) {}
+    const timer = setTimeout(
+      () => finish(reject, new Error(`${a.label || bin} timed out`)),
+      (parseInt(AGENT_TIMEOUT, 10) + 30) * 1000
+    );
+    child.on('error', e => finish(reject, new Error(`could not start ${bin}: ${firstLine(e)}`)));
+    child.stderr.on('data', d => { if (stderr.length < 8192) stderr += d.toString(); });
+
+    let buf = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', d => {
+      if (!parse) return emit(stripAnsi(d)); // plain-text CLI: pass it through
+      buf += d;
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line || line[0] !== '{') continue; // these CLIs interleave plain log lines
+        let o;
+        try { o = JSON.parse(line); } catch (_) { continue; }
+        try { parse(o); } catch (e) { console.error(`[bridge] ${a.id} parser: ${firstLine(e)}`); }
+      }
+    });
+
+    child.on('exit', code => {
+      if (ref.failed && !streamed) return finish(reject, new Error(ref.failed));
+      if (!streamed)
+        return finish(reject, new Error(cliError(stderr) || `${bin} exited (${code}) without a reply`));
+      finish(resolve, streamed);
+    });
+  });
+}
+
 // ---- HTTP helpers ----------------------------------------------------------
 
 function sendJson(res, code, obj) {
@@ -1389,20 +1813,21 @@ async function externalTurn(res, a, parsed, msg) {
   };
 
   try {
-    if (a.kind === 'claude-cli') {
-      // Claude Code remembers the conversation itself; we only carry its id.
+    if (a.kind === 'claude-cli' || a.kind === 'cli') {
+      // These agents remember the conversation themselves; we only carry the id.
+      const run = a.kind === 'claude-cli' ? runClaudeCli : runGenericCli;
       const meta = chatStore.meta(a.id, slug);
-      const ref = { cliSession: meta.cliSession || '', fresh: false };
+      const ref = { cliSession: meta.cliSession || '', fresh: false, failed: '' };
       try {
-        await runClaudeCli(a, ref, msg, onEvent);
+        await run(a, ref, msg, onEvent);
       } catch (e) {
         const emsg = (e && e.message) || '';
         // A resumable session can be gone (history pruned, store moved). Start a
         // fresh one once rather than dead-ending the chat on every later turn.
-        if (ref.cliSession && !ref.fresh && !streamedAny && /no conversation|not found|resume|session/i.test(emsg)) {
-          console.error(`[bridge] claude resume failed (${firstLine(e)}) — starting a fresh CLI session`);
-          const ref2 = { cliSession: '', fresh: false };
-          await runClaudeCli(a, ref2, msg, onEvent);
+        if (ref.cliSession && !ref.fresh && !streamedAny && /no conversation|not found|no such|unknown|resume|session|thread/i.test(emsg)) {
+          console.error(`[bridge] ${a.id} resume failed (${firstLine(e)}) — starting a fresh CLI session`);
+          const ref2 = { cliSession: '', fresh: false, failed: '' };
+          await run(a, ref2, msg, onEvent);
           ref.cliSession = ref2.cliSession;
         } else {
           throw e;
