@@ -136,7 +136,15 @@ if [[ "$DE" == hyprland ]]; then
   LUA="$HOME/.config/hypr/hyprland.lua"
   MARK_A="-- >>> openclaw-flyout >>>"
   MARK_B="-- <<< openclaw-flyout <<<"
-  if [[ -f "$LUA" ]] && grep -q "hl\." "$LUA" && ! grep -qF -e "$MARK_A" "$LUA"; then
+  # "Already wired" is NOT just "our marker is there". A hand-wired config counts
+  # too: if the Lua already mentions openclaw-sidebar, the user has set this up
+  # themselves — very likely on a different key, because `Super+O` may already
+  # belong to another panel. Appending our block over that adds a *second*,
+  # conflicting bind on a key the user did not pick. Any openclaw-sidebar
+  # reference is therefore enough to leave the config alone.
+  if [[ -f "$LUA" ]] && grep -q "hl\." "$LUA" \
+       && ! grep -qF -e "$MARK_A" "$LUA" \
+       && ! grep -q "openclaw-sidebar" "$LUA"; then
     log "Adding Super+O toggle, autostart and blur rule to hyprland.lua"
     cat >> "$LUA" <<EOF
 
@@ -150,6 +158,10 @@ hl.layer_rule({ name = "openclaw-flyout-noblur", match = { namespace = "openclaw
 $MARK_B
 EOF
     command -v hyprctl >/dev/null && hyprctl reload >/dev/null 2>&1 || true
+  elif [[ -f "$LUA" ]] && grep -q "openclaw-sidebar" "$LUA" && ! grep -qF -e "$MARK_A" "$LUA"; then
+    log "hyprland.lua already wires up openclaw-sidebar by hand — leaving it alone"
+    warn "Your own binds are kept as they are. If you want this install's defaults"
+    warn "(Super+O toggle, autostart, no-blur rule), remove your lines and re-run."
   else
     log "Hyprland rules already present or no Lua config — skipping"
     warn "If you use a plain hyprland.conf, bind manually:"

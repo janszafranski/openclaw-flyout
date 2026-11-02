@@ -413,3 +413,12 @@ So the deploy is guarded. If an installed file differs from the checkout, a
 install **stops** rather than overwriting it. Reconcile into the repo first, diffing against
 the saved copy, then re-run. `OPENCLAW_FLYOUT_FORCE=1 ./install.sh` proceeds regardless, and
 still takes the backup.
+
+The compositor config is guarded the same way, and for a sharper reason: the installer
+appends a `Super+O` bind, but on a machine running a second panel that key may already be
+taken (it was — by another flyout — and OpenClaw had been hand-bound to `Super+SHIFT+O`
+instead). The old check only looked for the installer's own `>>> openclaw-flyout >>>`
+marker, so a hand-wired config looked unconfigured and the block was appended on top,
+producing a second conflicting bind on a key the user never chose. Any mention of
+`openclaw-sidebar` in `hyprland.lua` now counts as "already wired" and the file is left
+untouched.
