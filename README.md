@@ -28,9 +28,11 @@ so it survives updates to whatever bar/desktop shell you use.
 
 - **[OpenClaw](https://openclaw.ai)** installed and configured (the flyout answers via *your* agent).
 - **Node.js** — runs the bridge.
-- **Quickshell** (`qs`) — draws the panel. Needs a **Wayland** session (Hyprland or KDE-Wayland; it won't map on X11).
+- **Quickshell** (`qs`) — draws the panel. Needs a **Wayland** session (**Hyprland** or **KDE Plasma**; it won't map on X11).
 - **sqlite3** — the bridge reads chat history from OpenClaw's session store.
-- A terminal for the ↗ hand-off (defaults to `alacritty`; edit `shell.qml` to change).
+- A terminal for the ↗ hand-off — auto-detected: `$TERMINAL`, else the first of
+  konsole/kitty/alacritty/foot/ghostty/wezterm/xterm on `PATH`.
+- Optional, for the 📎 file picker: `kdialog` (Plasma) or `zenity`. With neither, drag-and-drop still works.
 
 ## Install
 
@@ -41,10 +43,15 @@ cd openclaw-flyout
 ```
 
 `install.sh` deploys the bridge + panel + helper scripts into `~/.local` and
-`~/.config`, installs and enables the `systemctl --user` bridge service, and — on
-Hyprland with a `hyprland.lua` config — appends a guarded block that adds the
-**Super+O** toggle, autostart, and a blur-off rule. On KDE/other it drops an XDG
-autostart entry and prints the shortcut to bind manually.
+`~/.config`, and installs and enables the `systemctl --user` bridge service. It then
+wires up the **Super+O** toggle for whichever desktop you are on:
+
+- **Hyprland** with a `hyprland.lua` config — appends a guarded block with the toggle
+  bind, autostart, and a blur-off rule.
+- **KDE Plasma** — drops an XDG autostart entry plus an `openclaw-flyout.desktop` that
+  execs the toggle, and registers **Meta+O** against it in `kglobalshortcutsrc`
+  (`kwriteconfig6`/`kwriteconfig5`), then asks kglobalaccel to reread its config. No
+  manual binding.
 
 Remove everything with `./uninstall.sh` (or `make uninstall`). Your
 `shortcuts.json` is left in place.
@@ -67,6 +74,12 @@ systemd unit's `Environment=` lines). Common ones:
 The **launcher bar** at the bottom of the panel is user-editable — click **+** to
 add/remove shortcuts, or hand-edit `~/.config/quickshell/openclaw-sidebar/shortcuts.json`.
 A starter set ships in `shortcuts.json.example`.
+
+Everything **compositor-specific** — the edge gap, the corner rounding, the terminal and
+the file picker — is detected from the running session by `Platform.qml` and needs no
+configuration on Hyprland or Plasma. On a third compositor, or to force a choice, copy
+`platform.json.example` to `~/.config/quickshell/openclaw-sidebar/platform.json`; every
+key is optional and documented in the file, and edits apply without restarting the panel.
 
 See **[DOCUMENTATION.md](DOCUMENTATION.md)** for the architecture, the bridge API,
 IPC commands, and the hard-won design notes behind the trickier bits.

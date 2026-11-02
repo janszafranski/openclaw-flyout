@@ -117,8 +117,11 @@ qs -c openclaw-sidebar ipc call sidebar <cmd>
 > **Gotcha:** `qs ipc call` matches instances **by `WAYLAND_DISPLAY`**. If it's
 > unset, the call reports "No running instances … on display 'unk'" and silently
 > no-ops (rc still 0). Anything invoking IPC outside a normal Wayland client (a
-> script, a cron job) must `export WAYLAND_DISPLAY=wayland-1` first.
-> `openclaw-cli-chat.sh` pins it defensively for exactly this reason.
+> script, a cron job) must export it first. **Discover it, never hardcode it:** the
+> socket is `wayland-0` on most systems, `wayland-1` on some, and anything at all in
+> a second session — a literal turns the defensive fallback into a guaranteed miss.
+> `openclaw-cli-chat.sh` and the tray both scan `$XDG_RUNTIME_DIR/wayland-[0-9]*`
+> and take the first socket they find.
 
 ## 7. The ↗ CLI hand-off
 
@@ -148,7 +151,12 @@ left of it). The two right-hand corners are drawn as concave "scallop" fillets w
 a `Canvas` + `destination-out` arc, so the desktop *beside* the panel appears to
 have rounded corners. Header/footer strips and the scallop fillets are **fully
 opaque black** on purpose — at the body's ~80% alpha the desktop behind bled through
-as grey lines/curves. If you change `gaps_out`, match `edgeGap` in `shell.qml`.
+as grey lines/curves.
+
+Both numbers are compositor-specific and neither is written in `shell.qml` any more:
+they come from `Platform.edgeGap` and `Platform.scallop` (§11). If you change
+`gaps_out` or `decoration:rounding`, set the matching key in `platform.json` rather
+than editing QML.
 
 ## 10. The keyboard claim — the "typing in the flyout opened the app launcher" fix
 
@@ -185,6 +193,110 @@ The other end lives in `~/.config/hypr/hyprland.lua`, in the `>>> type-to-open >
 flyout has no dependency on it: with no launcher installed, the claim file is simply written and
 never read.
 
+## 11. Running on KDE Plasma — the platform layer
+
+The panel itself never needed porting. It is a `zwlr_layer_shell_v1` surface, and **KWin
+implements that protocol too** — so `PanelWindow`, `exclusiveZone` and
+`WlrKeyboardFocus.OnDemand` all have a real implementation on either desktop. What was not
+portable was a handful of hardcoded Hyprland numbers and tool names scattered through
+`shell.qml`. They now live in **`Platform.qml`** (a `pragma Singleton`), derived from the
+running session and overridable from `platform.json`.
+
+X11 stays out of scope on purpose: layer-shell is a Wayland protocol, so there is nothing to
+port to. The panel needs a Wayland session on either desktop.
+
+### What Platform decides
+
+| Property | Hyprland | Plasma | Why it has to differ |
+|----------|----------|--------|----------------------|
+| `edgeGap` | `10` | `0` | Hyprland insets anchored layer surfaces by `general:gaps_out`; the panel cancels that with negative margins. **KWin does not inset at all**, and negative layer-shell margins are not well defined in the protocol — applying them on Plasma pushed the header strip off-screen to fix a gap that was never there. |
+| `scallop` | `18` | `0` | The concave corner fillets must match the compositor's window rounding (`decoration:rounding`, 18 on omarchy) or they carve black notches out of nothing. Plasma's default rounding is 0, so `0` disables the fillets entirely (the `Canvas` items go `visible: false`). |
+| `kbClaim` | `true` | `false` | The type-to-open interlock of §10. Only omarchy's launcher reads the claim file; elsewhere we skip the write rather than silently no-op. |
+| `terminal` | `alacritty`… | `konsole`… | Resolved **by capability**, see below. |
+| `picker` | `zenity`… | `kdialog`… | Likewise. |
+
+Hyprland is detected by **`HYPRLAND_INSTANCE_SIGNATURE`**, which Hyprland sets for every
+client it launches — a stronger signal than `XDG_CURRENT_DESKTOP`, which is user-settable and
+which omarchy leaves as `Hyprland` even inside a nested session.
+
+Every key can be overridden in
+`~/.config/quickshell/openclaw-sidebar/platform.json` (see `platform.json.example`), so a user
+on a third compositor retunes without editing QML. The file is watched, so edits apply live. A
+half-written file keeps the *previous* values rather than dropping to defaults: `watchChanges`
+fires on truncate as well as on close, so a plain `editor > platform.json` momentarily reads as
+empty and would otherwise relayout the panel twice on every save.
+
+### Terminal and picker are resolved by capability, never by name
+
+A name is not a capability — hardcoding `alacritty` is exactly what made the **↗** hand-off dead
+on a stock Plasma box. One `sh` process at startup asks which of the candidates is actually on
+`PATH`, preferring the desktop's own (`konsole` under Plasma, `alacritty` elsewhere), and
+`$TERMINAL` beats both.
+
+Each terminal's "now run this program" flag differs, and getting it wrong silently opens an
+empty shell instead of the chat — so the flag is part of the spec table in `Platform.qml`
+(`konsole -e`, `kitty` bare, `wezterm start --`, …). An unknown `$TERMINAL` gets `-e`, the most
+widely understood convention.
+
+For the file picker we call the **portal backends** (`kdialog`, `zenity`) directly rather than
+`org.freedesktop.portal.FileChooser` itself: those are what xdg-desktop-portal-kde/-gtk would
+raise anyway, so the user sees the same native dialog, and Quickshell has no portal binding (the
+raw D-Bus call needs a `Response` subscription opened before the method call or the reply is
+lost). When neither exists the 📎 button reports itself disabled instead of failing silently —
+drag-and-drop still works.
+
+Callers that *bake* the result into a file on disk (the seeded `shortcuts.json`) must wait for
+`Platform.ready`, or they persist the wrong terminal.
+
+### Installing the shortcut on Plasma
+
+`install.sh` no longer prints a "now bind this yourself" notice. On Plasma it writes a
+`openclaw-flyout.desktop` that execs the IPC toggle and registers **Meta+O** against it with
+`kwriteconfig6` (falling back to `kwriteconfig5`) in `kglobalshortcutsrc` —
+kglobalaccel keys shortcuts *by desktop file*, so the toggle needs its own entry. kglobalaccel
+caches that file, so the new bind stays inert until it is told to reread it
+(`org.kde.KGlobalAccel.reloadConfiguration`); if that call fails the installer says so and names
+the fallback rather than leaving a silently dead keybind.
+
+### Verified on target
+
+Smoke-tested against **KWin 6.8** (`kwin_wayland --virtual`, `XDG_CURRENT_DESKTOP=KDE`), which
+settles the two questions the design could not answer on paper:
+
+- **The surface maps**, full-height on the left, header flush at `y=0` — which is also the direct
+  proof that `edgeGap` must be 0 here: the same panel with Hyprland's `-10` margins loses its
+  header off the top of the screen.
+- **KWin honours `exclusiveZone` for a left-anchored third-party layer surface.** A *maximized*
+  window fills exactly the screen minus the panel — the maximize work area, not just placement
+  policy, is reduced.
+- **`OnDemand` keyboard focus works**: clicking the chat box gives it the focus ring, and
+  keystrokes land in it. (Tested by injecting a real click + keys over
+  `org_kde_kwin_fake_input`, which KWin offers at v6.)
+
+The fallback if `exclusiveZone` ever misbehaves on another compositor is `pinned: false`
+(overlay mode), which needs no protocol support at all.
+
+## 12. The panel-state file — how the tray knows
+
+```
+$XDG_RUNTIME_DIR/openclaw-flyout.state   {"state":"open"|"closed","pid":N,"ns":"…"}
+```
+
+The tray used to answer *"is the flyout open?"* by grepping `hyprctl layers` for our layer
+namespace. That is Hyprland-only, so off Hyprland the whole tray was dead weight: `flyout_open()`
+was permanently `False`, the icon never lit, the checkbox never synced and "hide" never fired.
+
+It also could not tell **"closed"** from **"not running at all"** — which matters, because the
+header's ✕ calls `Qt.quit()`. After that the tray went on sending IPC into the void with no way
+to notice. With the state file it offers to *start* the panel instead.
+
+So the panel states its own condition and any compositor's tray can read it. The **pid** is what
+makes the file trustworthy: a reader checks the process is alive, so a file left behind by a
+crash (or by a kill that skipped `Component.onDestruction`) reads as "not running" rather than as
+a stale "open". Writes are atomic because the tray polls it — never let it read a half-written
+file. A clean exit deletes the file, so the tray sees "not running" immediately instead of
+waiting to notice the pid is gone.
+
 ---
 
 ## File map
@@ -194,8 +306,11 @@ bin/openclaw-ai-bridge.js        the bridge (Node)
 bin/openclaw-cli-chat.sh         ↗ CLI hand-off + reopen-on-exit
 bin/openclaw-dashboard.sh        open the Control UI with a token
 systemd/openclaw-ai-bridge.service  user service for the bridge
+tray/openclaw-flyout-tray        SNI tray icon (reads the panel-state file, §12)
 quickshell/openclaw-sidebar/
   shell.qml                      the panel
+  Platform.qml                   every compositor/desktop assumption, in one singleton (§11)
+  platform.json.example          optional per-compositor overrides (documented inline)
   icons/                         launcher icons
   shortcuts.json.example         starter launcher set (copied to shortcuts.json on install)
 install.sh / uninstall.sh        per-user deploy / remove
