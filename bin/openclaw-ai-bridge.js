@@ -67,10 +67,21 @@ const MODEL_ID = 'openclaw';
 // agent, so while the main agent is mid-turn the gateway rejects a flyout turn
 // with "already has an active turn claim". That is NOT a failure — the claim
 // frees the instant the main turn ends — so we must WAIT IT OUT and retry,
-// not surface "(no reply)". 8 retries x 2s ≈ 16s of patience covers a normal
-// turn; a very long main turn just needs a resend.
+// not surface "(no reply)".
+//
+// CLAIM-COLLISION budget is deliberately LONG (24 Sep 2026): the old 8x2s=16s
+// window was shorter than a normal agent turn, so a message sent while a
+// previous turn was still running (common — the diagnosis turns run minutes)
+// exhausted retries and surfaced "(no reply)". A real turn very rarely exceeds
+// ~4 min, so we wait up to ~5 min for the claim to free before giving up.
+// Non-claim transients (connection blips, restarts) keep the short budget.
 const AGENT_RETRIES = parseInt(process.env.OPENCLAW_BRIDGE_RETRIES || '8', 10);
 const RETRY_DELAY_MS = parseInt(process.env.OPENCLAW_BRIDGE_RETRY_DELAY_MS || '2000', 10);
+// Claim-collision-specific: many short polls (~5 min total) so a queued flyout
+// message waits out even a long in-flight turn instead of bouncing.
+const CLAIM_RETRIES = parseInt(process.env.OPENCLAW_BRIDGE_CLAIM_RETRIES || '100', 10);
+const CLAIM_DELAY_MS = parseInt(process.env.OPENCLAW_BRIDGE_CLAIM_DELAY_MS || '3000', 10);
+const CLAIM_RE = /active turn claim|turn claim|already has an active|active run/i;
 const TRANSIENT_RE = /FailoverError|Claude CLI failed|gateway (restart|shutdown|restarting)|UNAVAILABLE|ECONNREFUSED|ECONNRESET|socket hang up|EPIPE|active run|active turn claim|turn claim|already has an active|Command failed|exited before reply|non-?zero exit|timed? ?out/i;
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -214,17 +225,25 @@ function runAgent(message, sessionKey) {
 // session after a failed reused turn, so the retry starts clean.
 async function runAgentResilient(message, sessionKey) {
   let lastErr;
-  for (let attempt = 0; attempt <= AGENT_RETRIES; attempt++) {
+  let attempt = 0;
+  for (;;) {
     try {
       return await runAgent(message, sessionKey);
     } catch (e) {
       lastErr = e;
-      const transient = TRANSIENT_RE.test(e && e.message ? e.message : '');
-      if (!transient || attempt === AGENT_RETRIES) break;
+      const msg = e && e.message ? e.message : '';
+      const isClaim = CLAIM_RE.test(msg);
+      const transient = isClaim || TRANSIENT_RE.test(msg);
+      // Claim collisions get the long budget (wait out an in-flight turn);
+      // other transients keep the short one.
+      const maxAttempts = isClaim ? CLAIM_RETRIES : AGENT_RETRIES;
+      const delay = isClaim ? CLAIM_DELAY_MS : RETRY_DELAY_MS;
+      if (!transient || attempt >= maxAttempts) break;
+      attempt++;
       console.log(
-        `[bridge] transient turn failure (attempt ${attempt + 1}/${AGENT_RETRIES + 1}), retrying in ${RETRY_DELAY_MS}ms: ${firstLine(e)}`
+        `[bridge] ${isClaim ? 'claim collision' : 'transient turn failure'} (attempt ${attempt}/${maxAttempts}), retrying in ${delay}ms: ${firstLine(e)}`
       );
-      await sleep(RETRY_DELAY_MS);
+      await sleep(delay);
     }
   }
   throw lastErr;
@@ -889,7 +908,7 @@ const server = http.createServer((req, res) => {
             const claim = /turn claim|active run|already has an active/i.test(emsg);
             const transient = TRANSIENT_RE.test(emsg);
             sseChunk(res, claim
-              ? '**Bridge**: the main agent is still finishing its previous turn, so this message could not start yet. Please send it again in a moment.'
+              ? '**Bridge**: the previous turn ran for over 5 minutes and never freed the session, so this message could not start. It may be a stuck turn — try again, or restart the gateway (`systemctl --user restart openclaw-gateway`) if it persists.'
               : transient
                 ? '**Bridge**: the gateway was busy or restarting and the turn was interrupted — try again in a moment.'
                 : '**Bridge error**: ' + e.message);
