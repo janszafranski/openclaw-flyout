@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /*
- * Tests for the flyout's history reconcile, ported verbatim from
- * quickshell/openclaw-sidebar/shell.qml `reconcileHistory()`.
+ * Tests for the flyout's history reconcile,
+ * quickshell/openclaw-sidebar/Bridge.qml `reconcileHistory()`.
  *
  * It is the one piece of the panel with real algorithmic content, it is the
  * piece the flash / scroll-snap-back / "the question vanished" bugs all lived
  * in, and it got harder when /history became a WINDOW on the newest messages
  * rather than the whole transcript. QML has no test runner, so the function is
- * duplicated here; keep the two in sync (they are ~25 lines).
+ * lifted out of the QML source and compiled here — see liftFromQml() below.
  *
  *   node --test test/
  */
@@ -15,6 +15,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
 
 // --- fake ListModel, same surface as the QML one uses -----------------------
 function makeModel(rows = []) {
@@ -28,31 +30,38 @@ function makeModel(rows = []) {
   };
 }
 
-// --- the function under test (mirror of shell.qml) --------------------------
-function reconcileHistory(chatModel, next) {
-  var c = chatModel.count;
-  var n = next.length;
-  if (c === 0) {
-    for (var f = 0; f < n; f++) chatModel.append(next[f]);
-    return n > 0;
+// --- the function under test, LIFTED OUT OF Bridge.qml ----------------------
+// Not a copy. The body is read from the QML source and compiled here, so these
+// tests fail if someone edits the real reconcileHistory() and gets it wrong.
+// This file used to hold a hand-maintained duplicate with a "keep the two in
+// sync" comment — the same drift hazard that put the panel's isChatKey() and the
+// bridge's isChatSession() out of agreement in the first place.
+//
+// The lift is deliberately dumb: find the function, brace-match to its end,
+// rebind the one QML identifier it closes over (the ListModel) to a parameter.
+// That holds because reconcileHistory is pure apart from that model and has no
+// braces inside string literals. If either stops being true this throws loudly
+// rather than silently testing nothing.
+function liftFromQml() {
+  const src = fs.readFileSync(
+    path.join(__dirname, '..', 'quickshell', 'openclaw-sidebar', 'Bridge.qml'),
+    'utf8',
+  );
+  const sig = 'function reconcileHistory(next) {';
+  const start = src.indexOf(sig);
+  assert.notEqual(start, -1, 'reconcileHistory(next) not found in Bridge.qml');
+  let depth = 0, end = -1;
+  for (let i = start + sig.length - 1; i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}' && --depth === 0) { end = i; break; }
   }
-  var cur = [];
-  for (var s = 0; s < c; s++) { var r = chatModel.get(s); cur.push(r.role); cur.push(r.content); }
-  for (var o = 0; o < c; o++) {
-    var overlap = Math.min(n, c - o);
-    var ok = true;
-    for (var i = 0; i < overlap; i++) {
-      if (cur[2 * (o + i)] !== next[i].role || cur[2 * (o + i) + 1] !== next[i].content) { ok = false; break; }
-    }
-    if (!ok) continue;
-    if (n <= overlap) return false;
-    for (var a = overlap; a < n; a++) chatModel.append(next[a]);
-    return true;
-  }
-  chatModel.clear();
-  for (var k = 0; k < n; k++) chatModel.append(next[k]);
-  return true;
+  assert.notEqual(end, -1, 'could not brace-match reconcileHistory in Bridge.qml');
+  const body = src.slice(start + sig.length, end);
+  assert.ok(body.includes('chatModelInner'), 'reconcileHistory no longer uses chatModelInner');
+  return new Function('chatModel', 'next', body.replace(/\bchatModelInner\b/g, 'chatModel'));
 }
+
+const reconcileHistory = liftFromQml();
 
 // --- helpers ----------------------------------------------------------------
 // msgs(3) -> [u0, a0, u1] : alternating user/assistant, content is the index.

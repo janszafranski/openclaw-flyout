@@ -5,7 +5,9 @@
 #
 # Layout consumed (this repo):
 #   bin/openclaw-ai-bridge.js  bin/openclaw-cli-chat.sh  bin/openclaw-dashboard.sh
-#   quickshell/openclaw-sidebar/   (shell.qml + icons/ + shortcuts.json.example)
+#   quickshell/openclaw-sidebar/   (shell.qml + its *.qml components + icons/ +
+#                                   shortcuts.json.example — copied wholesale, so
+#                                   adding a component needs no change here)
 #   systemd/openclaw-ai-bridge.service
 set -euo pipefail
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,8 +31,8 @@ command -v sqlite3  >/dev/null 2>&1 || warn "sqlite3 not found — needed to rea
 command -v openclaw >/dev/null 2>&1 || warn "The 'openclaw' CLI is not on PATH — the flyout needs OpenClaw installed to answer."
 
 # --- drift guard -------------------------------------------------------------
-# The bridge and shell.qml are deployed by plain overwrite (`install`, `cp -r`),
-# and they are also the two files anyone debugging this thing edits in place.
+# The bridge and the panel's QML are deployed by plain overwrite (`install`,
+# `cp -r`), and they are also the files anyone debugging this thing edits in place.
 # That combination lost real work once: on 30 Sep 2026 an install silently
 # overwrote five weeks of live-only bridge fixes — elicitation handling and the
 # claim-collision retry budget — that had never been committed. They were only
@@ -56,8 +58,12 @@ check_drift() { # check_drift <repo source> <live target>
 }
 
 check_drift "$SELF/bin/openclaw-ai-bridge.js" "$HOME/.local/bin/openclaw-ai-bridge.js"
-check_drift "$SELF/quickshell/openclaw-sidebar/shell.qml" \
-            "$HOME/.config/quickshell/openclaw-sidebar/shell.qml"
+# Every component, not just shell.qml: since the split, shell.qml is a 150-line
+# shell and the logic worth losing lives in Bridge.qml, UsageStrip.qml and the
+# rest. Guarding only the entry point would quietly stop guarding anything.
+for q in "$SELF"/quickshell/openclaw-sidebar/*.qml; do
+  check_drift "$q" "$HOME/.config/quickshell/openclaw-sidebar/$(basename "$q")"
+done
 
 if [[ ${#DRIFTED[@]} -gt 0 && -z "${OPENCLAW_FLYOUT_FORCE:-}" ]]; then
   warn "These installed files are NEWER than this checkout and differ from it:"

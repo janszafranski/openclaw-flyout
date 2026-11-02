@@ -20,7 +20,7 @@ so it survives updates to whatever bar/desktop shell you use.
 |-------|--------------|
 | **`bin/openclaw-ai-bridge.js`** | Node HTTP service. `POST /v1/chat/completions` (streaming, OpenAI-shaped), `GET /sessions`, `GET /history`. Talks to OpenClaw via `openclaw acp` (streaming) with a one-shot `openclaw agent` fallback. Reads chat history from OpenClaw's SQLite store. Auto-starts the gateway if it's down. |
 | **`systemd/openclaw-ai-bridge.service`** | `systemctl --user` unit that keeps the bridge running. |
-| **`quickshell/openclaw-sidebar/`** | The panel itself (`shell.qml`) plus launcher icons. |
+| **`quickshell/openclaw-sidebar/`** | The panel itself — `shell.qml` (window + IPC) plus its components: `Bridge.qml` (all bridge I/O), the `Theme.qml` / `Config.qml` singletons, and `Header` / `MessageList` / `InputBar` / `UsageStrip` / `SessionsDrawer` / `LauncherBar` — plus launcher icons. |
 | **`bin/openclaw-cli-chat.sh`** | The **↗** button's hand-off: opens the *same* session in `openclaw tui`, and reopens the flyout however the terminal exits. |
 | **`bin/openclaw-dashboard.sh`** | Opens the OpenClaw Control UI with a valid auth token. |
 

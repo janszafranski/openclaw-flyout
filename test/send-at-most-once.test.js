@@ -13,10 +13,12 @@
  * The fix splits a send in two: the retry budget goes on a cheap idempotent
  * `GET /v1/models`, and the POST that carries the prompt gets no retry flags.
  *
- * The argv builders below are mirrors of shell.qml `pumpQueue()` /
- * `startChatPost()`; keep the two in sync (they are ~10 lines each). The live
- * cases then actually run curl against a stand-in bridge and count deliveries,
- * because the delivery count is the whole point of the change.
+ * The argv builders below are mirrors of Bridge.qml `pumpQueue()` /
+ * `startChatPost()` (they are ~10 lines each). `the argv mirrors still match
+ * Bridge.qml` at the foot reads the real file and fails if they drift, so the
+ * copy can't quietly stop describing what the panel does. The live cases then
+ * actually run curl against a stand-in bridge and count deliveries, because the
+ * delivery count is the whole point of the change.
  *
  *   node --test test/
  */
@@ -27,7 +29,7 @@ const assert = require('node:assert');
 const http = require('node:http');
 const { execFile } = require('node:child_process');
 
-// --- mirrors of shell.qml ---------------------------------------------------
+// --- mirrors of Bridge.qml --------------------------------------------------
 function preflightCommand(base) {
   return ['curl', '-s', '-o', '/dev/null', '-f',
     '--retry', '5', '--retry-connrefused', '--retry-delay', '2',
@@ -174,4 +176,41 @@ test('a bridge that is down at send time and comes up is waited out, once', asyn
   } finally {
     await b.close();
   }
+});
+
+/*
+ * The mirrors above are only evidence as long as they still describe Bridge.qml.
+ * Pull the two argv literals out of the real file and compare them flag for
+ * flag. The one that matters most is the negative: if a future edit puts any
+ * `--retry*` back on the POST, the at-most-once property is gone and no live
+ * case above would notice, because they exercise the mirrors, not the panel.
+ */
+test('the argv mirrors still match Bridge.qml', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const qml = fs.readFileSync(
+    path.join(__dirname, '..', 'quickshell', 'openclaw-sidebar', 'Bridge.qml'),
+    'utf8'
+  );
+
+  // `x.command = [ ... ];` -> the quoted string literals, in order. The two
+  // commands are built from string literals plus `bridge.base + "/path"`, so
+  // reading the literals out is enough to compare the flags.
+  const argvOf = (assignee, source) => {
+    const m = source.match(new RegExp(assignee + '\\.command = \\[([\\s\\S]*?)\\];'));
+    assert.ok(m, `could not find ${assignee}.command in Bridge.qml`);
+    return (m[1].match(/"[^"]*"/g) || []).map(s => s.slice(1, -1));
+  };
+
+  const BASE = 'http://127.0.0.1:8787';
+  const literals = cmd => cmd.map(a => a.startsWith(BASE) ? a.slice(BASE.length) : a);
+
+  assert.deepStrictEqual(argvOf('preflightProc', qml), literals(preflightCommand(BASE)),
+    'preflightProc.command in Bridge.qml has drifted from preflightCommand() here');
+
+  const post = argvOf('chatProc', qml);
+  assert.deepStrictEqual(post, literals(chatPostCommand(BASE, '')).filter(a => a !== ''),
+    'chatProc.command in Bridge.qml has drifted from chatPostCommand() here');
+  assert.ok(!post.some(a => a.startsWith('--retry')),
+    'a --retry flag is back on the POST that carries the prompt: the turn can run twice again');
 });
