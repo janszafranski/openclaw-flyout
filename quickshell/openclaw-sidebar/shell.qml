@@ -329,12 +329,34 @@ ShellRoot {
             root.activity = "";
             if (root.curIdx >= 0 && root.streamBuf.length === 0)
                 chatModel.set(root.curIdx, { "role": "assistant",
-                    "content": exitCode === 0 ? "(no reply)"
-                        : "**Can't reach the bridge.** Is `openclaw-ai-bridge.service` running? (curl exit " + exitCode + ")" });
+                    "content": root.sendFailureText(exitCode) });
             root.loadSessions();   // refresh recent-chats
             settleTimer.restart(); // hold the history poll off until the turn flushes
             root.pumpQueue();      // send next queued message, if any
         }
+    }
+
+    // What to show when the POST that carried the prompt produced no assistant
+    // text. Only ever called for the delivered request, so it can say "sent".
+    function sendFailureText(exitCode) {
+        if (exitCode === 0) return "(no reply)";
+        // 22 = -f/--fail: the bridge answered, with an HTTP error status. It is
+        // up, it just refused this turn (e.g. a 503 while restarting). Curl is
+        // deliberately not retrying that for us — see pumpQueue() — so say so
+        // plainly and leave the decision to re-send with the user.
+        if (exitCode === 22)
+            return "**The bridge refused this turn** (HTTP error). The prompt was sent once and not retried — send it again if you want to retry.";
+        return "**Can't reach the bridge.** Is `openclaw-ai-bridge.service` running? (curl exit " + exitCode + ")";
+    }
+
+    // Preflight failure wording. Distinct from sendFailureText() on purpose: the
+    // prompt never left the machine here, and an exit 22 on the probe means the
+    // bridge is answering but rejecting us (e.g. the loopback guard), not that a
+    // turn was refused.
+    function preflightFailureText(exitCode) {
+        if (exitCode === 22)
+            return "**The bridge rejected the connection** (HTTP error on `/v1/models`). Nothing was sent.";
+        return "**Can't reach the bridge.** Is `openclaw-ai-bridge.service` running? (curl exit " + exitCode + ")";
     }
 
     // --- claudebar poller: one-shot `claudebar --json`, parsed on exit ---
@@ -726,6 +748,28 @@ ShellRoot {
         root.pumpQueue();
     }
 
+    // The prompt for the turn being set up, held between the preflight probe and
+    // the POST that carries it.
+    property string outgoing: ""
+
+    // A send is two curl runs, and the retry budget sits on the FIRST one only.
+    //
+    // `--retry` does not mean "retry before delivery". It retries curl's
+    // "transient" errors, and per `man curl` those include HTTP 408, 429, 500,
+    // 502, 503 and 504 — all of which the bridge can only answer with AFTER it
+    // has accepted the POST. So a bridge that 503s mid-turn made curl re-send
+    // the same prompt up to 5 more times, and the agent — which has shell and
+    // filesystem tools — ran the turn again each time. Measured against a server
+    // that accepts the POST and replies 503: 6 deliveries. Dropping
+    // --retry-all-errors (6a606f1 -> 81c8f26) did not change that number.
+    //
+    // So: spend the retry budget on a cheap idempotent `GET /v1/models`, which
+    // can be re-sent as often as curl likes because it carries no prompt and
+    // starts no turn. Once that answers, the bridge is up, and the POST goes out
+    // with no retry flags at all — delivered at most once, by construction.
+    // Keeps the "ride out a bridge restart instead of showing a dead screen"
+    // behaviour 6a606f1 was added for, at the cost of one extra round-trip.
+    // See test/send-at-most-once.test.js, which pins both halves down.
     function pumpQueue() {
         if (root.busy || root.pending.length === 0) return;
         var t = root.pending.shift();
@@ -735,21 +779,53 @@ ShellRoot {
         root.curIdx = chatModel.count - 1;
         root.streamBuf = "";
         root.activity = "";
+        root.outgoing = t;
 
+        // ~5 tries over ~10 s covers a bridge restart. --max-time caps the whole
+        // probe so a hung bridge can't wedge the queue instead of erroring.
+        preflightProc.command = ["curl", "-s", "-o", "/dev/null", "-f",
+            "--retry", "5", "--retry-connrefused", "--retry-delay", "2",
+            "--max-time", "30",
+            root.base + "/v1/models"];
+        preflightProc.running = true;
+    }
+
+    // Phase 1: idempotent probe. Nothing here carries the prompt, so every retry
+    // it makes is free of side effects.
+    Process {
+        id: preflightProc
+        onExited: function(exitCode, exitStatus) {
+            if (exitCode === 0) {
+                root.startChatPost();
+                return;
+            }
+            // Never delivered, so the turn definitively did not run. Fail the
+            // bubble and move the queue along rather than POSTing into the dark.
+            root.outgoing = "";
+            root.busy = false;
+            root.activity = "";
+            if (root.curIdx >= 0)
+                chatModel.set(root.curIdx, { "role": "assistant",
+                    "content": root.preflightFailureText(exitCode) });
+            root.pumpQueue();
+        }
+    }
+
+    // Phase 2: the real turn. curl -N = unbuffered so SSE deltas render live;
+    // payload passed as a single argv (no shell, no quoting issues).
+    function startChatPost() {
         var payload = JSON.stringify({
             "model": "openclaw",
             "session": root.currentSession,
-            "messages": [{ "role": "user", "content": t }],
+            "messages": [{ "role": "user", "content": root.outgoing }],
             "stream": true
         });
-        // curl -N = unbuffered; payload passed as a single argv (no shell, no quoting issues).
-        // --retry-connrefused + --retry: if the bridge is momentarily down (e.g. a
-        // restart to apply a fix, or a blip), wait it out silently instead of
-        // showing a dead "Can't reach the bridge" screen. ~5 tries over ~10s covers
-        // a bridge restart; --retry-all-errors so transient 5xx/refusals also retry.
-        chatProc.command = ["curl", "-N", "-s", "-X", "POST",
-            "--retry", "5", "--retry-connrefused", "--retry-delay", "2",
-            "--retry-all-errors",
+        root.outgoing = "";
+        // Deliberately NO --retry* flags on this request: it carries the prompt,
+        // and any retry of it runs the turn a second time. -f/--fail so an HTTP
+        // error status surfaces as a failure (exit 22) instead of being rendered
+        // as a bare "(no reply)", which just invites the user to re-send by hand.
+        chatProc.command = ["curl", "-N", "-s", "-f", "-X", "POST",
             root.base + "/v1/chat/completions",
             "-H", "Content-Type: application/json",
             "-d", payload];

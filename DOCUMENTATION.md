@@ -377,6 +377,59 @@ halves down, including the `request_permission` misfire.
 
 ---
 
+## 12. The chat send is at-most-once — the "it ran my prompt six times" fix
+
+A send is **two** curl runs, and only the first one may be retried.
+
+```
+pumpQueue()      curl --retry 5 --retry-connrefused --retry-delay 2 GET /v1/models
+                   |  idempotent probe: carries no prompt, starts no turn
+                   v
+startChatPost()  curl -N -f -X POST /v1/chat/completions   <- no --retry* at all
+```
+
+**Why.** The panel streams its turn through `curl` because QML's
+`XMLHttpRequest` buffers the whole response and can't render SSE token-by-token
+(§1). That puts the retry policy in curl's hands — and `--retry` does **not**
+mean "retry only before delivery". Per `man curl`, its *transient* set includes
+HTTP **408, 429, 500, 502, 503, 504**, every one of which the bridge can only
+answer with *after* it has accepted the POST. So a bridge that 503s — e.g. while
+restarting, or hitting the claim-collision path — made curl re-send the same
+prompt, and the agent, which has shell and filesystem tools, **ran the turn
+again each time**. A "delete the old exports" prompt is not safe to run six
+times.
+
+Measured against a stand-in bridge that accepts the POST and replies 503:
+
+| POST flags | deliveries |
+|---|---|
+| `--retry 5 --retry-connrefused --retry-all-errors` | 6 |
+| `--retry 5 --retry-connrefused` (dropping `--retry-all-errors` alone) | **6** |
+| no `--retry*` flags, behind the probe | **1** |
+
+Dropping `--retry-all-errors` fixed the dropped-socket case and left the 5xx
+case wide open — that flag was never what made a 5xx retry.
+
+**What the probe buys.** The retry budget still exists, it just sits on a
+request that is free to re-send. `GET /v1/models` is a constant JSON response
+(~0.5 ms against the live bridge), so the extra round-trip is noise next to a
+turn. A bridge that is down at send time and comes up a few seconds later is
+still waited out silently instead of showing a dead "Can't reach the bridge"
+screen, which is what the retry was added for in the first place.
+
+**`-f` on the POST.** Without it curl exits 0 on a 503, and the empty stream
+renders as `(no reply)` — which reads like "the agent had nothing to say" and
+invites the user to re-send by hand, re-creating the duplicate turn the flags no
+longer can. With `-f` an HTTP error is exit 22 and says so, and the decision to
+re-send stays with the user. The two failure messages are deliberately
+different: the probe failing means **nothing was sent**, the POST failing means
+the prompt **was** sent once and was not retried.
+
+Pinned by `test/send-at-most-once.test.js` (argv shape, the 503 delivery count,
+and the bridge-restart case).
+
+---
+
 ## File map
 
 ```
@@ -394,6 +447,7 @@ install.sh / uninstall.sh        per-user deploy / remove
 Makefile                         thin wrapper: make install / uninstall / check
 test/                            unit tests (node --test), run by make check
   elicitation.test.js            structured-question handling (§11)
+  send-at-most-once.test.js      the chat send's delivery count (§12)
   title-flags.test.js            drawer title flags, and that no token is in the repo
   reconcile.test.js              history window reconciliation (§4)
   poll-protocol.check.js         the history poll's request shape (§4)
