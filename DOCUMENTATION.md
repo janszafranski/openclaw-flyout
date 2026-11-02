@@ -314,6 +314,54 @@ never read.
 
 ---
 
+## 11. Structured questions — the "the popup hangs and I have to reboot" fix
+
+ACP is bidirectional. Mid-turn the agent can send the *client* a request and block on the
+answer. The bridge already handles one of those (`session/request_permission`, auto-approved —
+see §2), but there is a second: an **elicitation**, the structured-input request behind
+AskUserQuestion. The agent asks a question with a list of clickable options and waits for an
+option id back on the JSON-RPC correlation id.
+
+The flyout cannot answer one. Its wire format to the panel is an OpenAI-style SSE stream of text
+chunks — there is no channel for "draw these four buttons, and when one is clicked return its id
+against request 42". So the handler used to fall through to its default reply:
+
+```json
+{ "id": 42, "error": { "code": -32601, "message": "not supported" } }
+```
+
+which looks correct and is the whole bug. A JSON-RPC *error* is not an answer to an elicitation:
+the SDK-side call stays pending and keeps waiting. The turn stops dead — no tokens, no error, no
+completion — until the SDK's own **15-minute elicitation timeout** fires. From the panel it is
+indistinguishable from a hung machine, which is why it got rebooted.
+
+The fix is to treat an elicitation as *answerable in prose*, and never leave it pending:
+
+1. **Detect it.** `isElicitationRequest` matches the method name (`elicit`, `request_input`,
+   `ask_user`, `question`, …), and falls back to the payload *shape* — a `questions` or `options`
+   array, a `requestedSchema`, a `form`/`url` mode — because builds differ on the method name and
+   an unrecognised request is exactly the hang. The shape fallback explicitly refuses
+   `session/request_permission`, which also carries an `options` array and has its own
+   auto-approve path above this branch; claiming it here would decline every tool permission.
+2. **Show it.** `renderElicitation` flattens the payload into ordinary markdown — the question in
+   bold, options as a numbered list with their descriptions — prefixed with a line telling the
+   reader why it arrived as text and that they can just reply normally. It emits as a `content`
+   event, so it lands in the transcript like any other assistant text.
+3. **Resolve it immediately.** `elicitationDecline` sends a *successful* result carrying both
+   `action: 'decline'` (the ACP elicitation shape) and `outcome: { outcome: 'cancelled' }` (the
+   permission-style shape), so whichever field the runtime reads, the call unblocks. The model
+   sees a declined question and carries on in plain text — which it is perfectly good at.
+
+The net effect: the question still reaches Jan, the answer still reaches the model, and the turn
+cannot hang. The round trip is just one extra chat message instead of a button click.
+
+Rendering runs mid-turn on whatever the model sent, so it is written not to throw; the call site
+also wraps it in a `try` so that even a throw cannot stop the decline from being sent. Losing the
+question text is survivable, losing the decline is the hang. `test/elicitation.test.js` pins both
+halves down, including the `request_permission` misfire.
+
+---
+
 ## File map
 
 ```

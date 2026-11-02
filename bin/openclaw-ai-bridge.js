@@ -87,6 +87,64 @@ const TRANSIENT_RE = /FailoverError|Claude CLI failed|gateway (restart|shutdown|
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const firstLine = e => String((e && e.message) || e || '').split('\n')[0];
 
+// ---- AskUserQuestion / ACP elicitation handling ----------------------------
+// The flyout stream cannot render clickable option buttons and route an answer
+// back on the correlation id, so an AskUserQuestion / structured-input request
+// would otherwise block the turn until the SDK's 15-min elicitation timeout.
+// We detect such a server->client request, surface it as plain chat text, and
+// decline it immediately so the model answers in prose and the turn never hangs.
+function isElicitationRequest(o) {
+  const m = String((o && o.method) || '').toLowerCase();
+  if (/elicit|request_input|requestinput|user_?input|ask_?user|question/.test(m)) return true;
+  // Some builds send it under a generic method but with a questions/options
+  // payload — detect by shape as a fallback.
+  const p = o && o.params;
+  if (p && (Array.isArray(p.questions) || Array.isArray(p.options) ||
+            p.requestedSchema || (p.mode && /form|url/.test(String(p.mode))))) {
+    // Don't misfire on session/request_permission (handled separately above).
+    if (!/request_permission/i.test(String((o && o.method) || ''))) return true;
+  }
+  return false;
+}
+
+// Turn an elicitation payload into readable chat text with numbered options.
+function renderElicitation(params) {
+  const p = params || {};
+  const out = [];
+  out.push('_(A structured question was raised; the flyout can\'t show clickable options, so here it is as text — just reply in your own words.)_');
+  const questions = Array.isArray(p.questions) ? p.questions
+    : (p.question || p.message) ? [{ question: p.question || p.message, options: p.options }]
+    : [];
+  if (!questions.length && p.message) out.push('\n' + String(p.message));
+  questions.forEach((q, qi) => {
+    const qtext = q.question || q.header || q.message || ('Question ' + (qi + 1));
+    out.push('\n**' + String(qtext).trim() + '**');
+    const opts = Array.isArray(q.options) ? q.options : [];
+    opts.forEach((opt, i) => {
+      const label = typeof opt === 'string' ? opt
+        : ((opt && (opt.label || opt.optionId)) || JSON.stringify(opt));
+      const desc = (opt && opt.description) ? ' — ' + opt.description : '';
+      out.push((i + 1) + '. ' + String(label).trim() + desc);
+    });
+  });
+  return out.join('\n') + '\n';
+}
+
+// A graceful decline response, matched to the request scope so the SDK unblocks
+// cleanly. Covers both the ACP elicitation shape ({action:'decline'}) and the
+// permission-style outcome shape, so whichever the runtime expects resolves.
+function elicitationDecline(id, params) {
+  return {
+    jsonrpc: '2.0',
+    id,
+    result: {
+      action: 'decline',
+      outcome: { outcome: 'cancelled' },
+      _meta: { message: 'Answered in chat text (flyout has no popup channel).' },
+    },
+  };
+}
+
 // Token-by-token streaming via `openclaw acp`, unless disabled (falls back to one-shot).
 const STREAM_ENABLED = (process.env.OPENCLAW_BRIDGE_STREAM || '1') !== '0';
 // Auto-approve tool-permission prompts during a turn, matching the one-shot
@@ -341,6 +399,19 @@ function runAgentStreaming(message, sessionKey, onEvent) {
             }
             if (pick) send({ jsonrpc: '2.0', id: o.id, result: { outcome: { outcome: 'selected', optionId: pick.optionId } } });
             else send({ jsonrpc: '2.0', id: o.id, result: { outcome: { outcome: 'cancelled' } } });
+          } else if (isElicitationRequest(o)) {
+            // AskUserQuestion / ACP structured-input elicitation. This path used
+            // to reply `-32601 not supported`, which left the SDK-side call
+            // waiting → the whole turn hung until the 15-min elicitation timeout
+            // (Jan's recurring "popup hangs, forces reboot" bug). The flyout's
+            // OpenAI-style SSE stream has no way to render clickable options and
+            // return an answer on the correlation id, so instead we resolve the
+            // request IMMEDIATELY: surface the question + options as visible chat
+            // text, then send a graceful `decline`/`cancel` so the model simply
+            // continues in plain text. The turn can no longer hang here.
+            const emit = ev => { try { onEvent(ev); } catch (_) {} };
+            try { emit({ kind: 'content', text: renderElicitation(o.params) }); } catch (_) {}
+            send(elicitationDecline(o.id, o.params));
           } else {
             send({ jsonrpc: '2.0', id: o.id, error: { code: -32601, message: 'not supported' } });
           }
