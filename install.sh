@@ -28,6 +28,47 @@ command -v qs       >/dev/null 2>&1 || warn "Quickshell (qs) not found — neede
 command -v sqlite3  >/dev/null 2>&1 || warn "sqlite3 not found — needed to read chat history (install 'sqlite')."
 command -v openclaw >/dev/null 2>&1 || warn "The 'openclaw' CLI is not on PATH — the flyout needs OpenClaw installed to answer."
 
+# --- drift guard -------------------------------------------------------------
+# The bridge and shell.qml are deployed by plain overwrite (`install`, `cp -r`),
+# and they are also the two files anyone debugging this thing edits in place.
+# That combination lost real work once: on 30 Sep 2026 an install silently
+# overwrote five weeks of live-only bridge fixes — elicitation handling and the
+# claim-collision retry budget — that had never been committed. They were only
+# recoverable because a hand-made backup happened to be sitting next to them.
+#
+# So an overwrite of a *differing* target always leaves a copy behind, and if
+# the target also looks NEWER than the repo source — the signature of a local
+# hand-edit the repo does not yet contain — we stop instead of writing over it.
+# Reconcile into the repo first, then install. OPENCLAW_FLYOUT_FORCE=1 proceeds
+# anyway (the backup is taken either way).
+STAMP="$(date +%Y%m%d-%H%M%S)"
+DRIFTED=()
+
+check_drift() { # check_drift <repo source> <live target>
+  local src="$1" dst="$2" bak
+  [[ -e "$dst" ]] || return 0
+  cmp -s "$src" "$dst" && return 0   # identical — nothing to lose
+  bak="$dst.local-$STAMP"
+  cp -p "$dst" "$bak"
+  warn "$(basename "$dst") differs from the repo — copy saved: $bak"
+  [[ "$dst" -nt "$src" ]] && DRIFTED+=("$dst")
+  return 0
+}
+
+check_drift "$SELF/bin/openclaw-ai-bridge.js" "$HOME/.local/bin/openclaw-ai-bridge.js"
+check_drift "$SELF/quickshell/openclaw-sidebar/shell.qml" \
+            "$HOME/.config/quickshell/openclaw-sidebar/shell.qml"
+
+if [[ ${#DRIFTED[@]} -gt 0 && -z "${OPENCLAW_FLYOUT_FORCE:-}" ]]; then
+  warn "These installed files are NEWER than this checkout and differ from it:"
+  for f in "${DRIFTED[@]}"; do warn "    $f"; done
+  warn "That usually means they were hand-edited after the last install, and"
+  warn "those edits are not in the repo. Installing would overwrite them."
+  warn "Reconcile them into the repo first (diff against the saved .local-$STAMP"
+  warn "copy), then re-run. To install anyway: OPENCLAW_FLYOUT_FORCE=1 ./install.sh"
+  die "Refusing to overwrite newer local files."
+fi
+
 # --- deploy ------------------------------------------------------------------
 log "Deploying bridge, panel and helper scripts"
 install -Dm755 "$SELF/bin/openclaw-ai-bridge.js" "$HOME/.local/bin/openclaw-ai-bridge.js"

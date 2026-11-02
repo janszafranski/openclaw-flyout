@@ -51,9 +51,24 @@ Two delta shapes are emitted:
 
 Turn execution tries **`openclaw acp`** first (true token-by-token streaming over
 JSON-RPC on stdio). If ACP produces nothing or fails *before any text streamed*, it
-falls back to the one-shot **`openclaw agent --json`** path (with one retry on
-transient errors). If text already streamed and *then* the connection broke, the
-turn ends where it is — restarting would duplicate text.
+falls back to the one-shot **`openclaw agent --json`** path (with a retry on
+transient errors — see below). If text already streamed and *then* the connection broke,
+the turn ends where it is — restarting would duplicate text.
+
+### Retry budgets
+
+A failed turn is retried on two quite different budgets, because two quite different
+things go wrong:
+
+| cause | budget | why |
+|---|---|---|
+| **claim collision** — the gateway reports "already has an active turn claim" | `100 x 3s` ≈ 5 min | Not a failure. The flyout shares its gateway session with the main agent, so a message sent mid-turn is refused until that turn ends. It must be *waited out*: the old shared 16s budget was shorter than a normal agent turn, so an ordinary queued message exhausted its retries and surfaced "(no reply)". |
+| any other transient — gateway restart, failover, `ECONNREFUSED`, OOM kill | `8 x 2s` = 16s | A genuine blip that either clears in seconds or is not going to. Waiting 5 minutes on one helps nobody. |
+
+Both are env-overridable (`OPENCLAW_BRIDGE_CLAIM_RETRIES` / `_CLAIM_DELAY_MS`,
+`OPENCLAW_BRIDGE_RETRIES` / `_RETRY_DELAY_MS`). Exhausting the claim budget means the
+session is genuinely stuck rather than busy, so that message says so and points at
+`systemctl --user restart openclaw-gateway` instead of suggesting a resend.
 
 ### `GET /sessions`
 Returns real, user-facing chats (newest first) for the recent-chats drawer.
@@ -377,4 +392,24 @@ quickshell/openclaw-sidebar/
   shortcuts.json.example         starter launcher set (copied to shortcuts.json on install)
 install.sh / uninstall.sh        per-user deploy / remove
 Makefile                         thin wrapper: make install / uninstall / check
+test/                            unit tests (node --test), run by make check
+  elicitation.test.js            structured-question handling (§11)
+  title-flags.test.js            drawer title flags, and that no token is in the repo
+  reconcile.test.js              history window reconciliation (§4)
+  poll-protocol.check.js         the history poll's request shape (§4)
 ```
+
+### Installing over a drifted deployment
+
+`install.sh` overwrites the bridge and `shell.qml` in place, and those are exactly the two
+files you end up hand-editing while debugging. That cost real work once — an install on
+30 Sep 2026 dropped five weeks of uncommitted live-only bridge fixes (the two described in
+§11 and in *Retry budgets* above), recoverable only because a hand-made backup happened to
+be next to them.
+
+So the deploy is guarded. If an installed file differs from the checkout, a
+`<file>.local-<timestamp>` copy is saved before it is written over; and if it is also
+*newer* than the checkout — the signature of a hand-edit the repo does not have yet — the
+install **stops** rather than overwriting it. Reconcile into the repo first, diffing against
+the saved copy, then re-run. `OPENCLAW_FLYOUT_FORCE=1 ./install.sh` proceeds regardless, and
+still takes the backup.
