@@ -96,8 +96,10 @@ Singleton {
     // get wrong, and is pinned on the bridge side by test/bridge.test.js
     // ("isInternalSessionKey").
     //
-    // The throwaway `agent:main:flyout-<ts>` keys ARE restorable (the bridge pins
-    // them back to the default session on send).
+    // The `agent:main:flyout-<ts>` keys ARE restorable: since the bridge stopped
+    // pinning them back to the default session they are ordinary sessions, with
+    // their own history and their own row in the drawer, so reopening one is not
+    // reopening a blank panel.
     function isRestorableSession(key) {
         if (!key || !key.length) return false;
         return !/:cron:|:run:|:hook:|:node:|:subagent:/.test(key);
@@ -259,7 +261,11 @@ Singleton {
                 // that as "contained, no change", but there is no point paying for the
                 // diff — and the version must NOT be recorded, or we'd stop polling
                 // for the very turn we're waiting on.
-                if (bridge.busy && !restoring) return;
+                // ...and not when the model is EMPTY: there is no optimistic state to
+                // protect there, and bailing left a switch made mid-turn (which clears
+                // first — see switchSession) staring at a blank panel until the turn
+                // finished.
+                if (bridge.busy && !restoring && chatModelInner.count > 0) return;
                 if (typeof d.version === "number") {
                     bridge.histVersion = d.version;
                     bridge.histVersionKey = key;
@@ -281,6 +287,18 @@ Singleton {
     function switchSession(key) {
         bridge.currentSession = key;
         bridge.resetHistVersion();   // the cached version belongs to the old chat
+        // Drop the outgoing transcript BEFORE loading the new one. reconcileHistory()
+        // would rebuild on divergence anyway, but only once /history answers — until
+        // then the old chat's text sits on screen under the new chat's header, and
+        // the busy guard below would keep it there for the whole of an in-flight
+        // turn. Clearing makes the switch immediate and unconditional.
+        chatModelInner.clear();
+        // A turn still streaming belongs to the session we just left, and its row
+        // index means nothing against this model. Detach it so its deltas (and the
+        // onExited fallback text) can't land on a row of the transcript we are about
+        // to show. The turn still completes and flushes to the store, so switching
+        // back shows it in full.
+        bridge.curIdx = -1;
         // A deliberate switch should land on the newest message.
         bridge.followRequested();
         bridge.loadHistory(key);
@@ -288,9 +306,16 @@ Singleton {
         if (bridge.isRestorableSession(key)) bridge.saveLastSession(key);
     }
 
+    // A REAL new session: `agent:main:flyout-<ts>` is created on demand by the
+    // gateway on the first turn (`openclaw acp` runs without --require-existing),
+    // the bridge no longer coerces it back to the default, and it shows up in the
+    // drawer once it has a message — so that is the way back to it, alongside the
+    // on-disk lastSession which reopens it after a relaunch.
     function newChat() {
         bridge.currentSession = "agent:main:flyout-" + Date.now();
         chatModelInner.clear();
+        // Detach any still-streaming turn — it belongs to the session we just left.
+        bridge.curIdx = -1;
         bridge.resetHistVersion();
         bridge.saveLastSession(bridge.currentSession);
     }
@@ -307,6 +332,13 @@ Singleton {
     // arrives (SplitParser), updating the message live.
     property string streamBuf: ""
     property int    curIdx: -1
+
+    // Is the streaming row this turn claimed still a row of the model on screen?
+    // Two ways it stops being one: switchSession/newChat set curIdx to -1 because
+    // the view moved to another chat, or the model shrank under it (a clear, or
+    // reconcileHistory rebuilding on a diverged window). Writing through either
+    // would put this turn's text into someone else's transcript, or past its end.
+    function rowLive(i) { return i >= 0 && i < chatModelInner.count; }
 
     Process {
         id: chatProc
@@ -337,14 +369,17 @@ Singleton {
                         }
                     } catch (e) { /* partial line — completes on next read */ }
                 }
-                if (changed)
+                // curIdx is -1 once the view has moved off this turn's session
+                // (switchSession / newChat), and the model may also be shorter than
+                // it was. Only write while the target row still exists.
+                if (changed && bridge.rowLive(bridge.curIdx))
                     chatModelInner.set(bridge.curIdx, { "role": "assistant", "content": bridge.streamBuf });
             }
         }
         onExited: function(exitCode, exitStatus) {
             bridge.busy = false;
             bridge.activity = "";
-            if (bridge.curIdx >= 0 && bridge.streamBuf.length === 0)
+            if (bridge.rowLive(bridge.curIdx) && bridge.streamBuf.length === 0)
                 chatModelInner.set(bridge.curIdx, { "role": "assistant",
                     "content": bridge.sendFailureText(exitCode) });
             bridge.loadSessions();   // refresh recent-chats
@@ -446,7 +481,7 @@ Singleton {
             bridge.outgoing = "";
             bridge.busy = false;
             bridge.activity = "";
-            if (bridge.curIdx >= 0)
+            if (bridge.rowLive(bridge.curIdx))
                 chatModelInner.set(bridge.curIdx, { "role": "assistant",
                     "content": bridge.preflightFailureText(exitCode) });
             bridge.pumpQueue();

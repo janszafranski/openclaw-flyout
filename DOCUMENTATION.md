@@ -72,10 +72,11 @@ session is genuinely stuck rather than busy, so that message says so and points 
 
 ### `GET /sessions`
 Returns real, user-facing chats (newest first) for the recent-chats drawer.
-Internal/derived sessions (cron jobs + their runs, `flyout-<ts>` throwaways,
-probe/test keys) are filtered out by `isChatSession()`. A session whose only
-content is bootstrap/harness preamble has a `null` title and is dropped too — the
-default flyout session is the one exception (always kept).
+Internal/derived sessions (cron jobs + their runs, probe/test keys) are filtered out
+by `isChatSession()`. A session whose only content is bootstrap/harness preamble has a
+`null` title and is dropped too — the default flyout session is the one exception
+(always kept). `flyout-<ts>` "new chat" keys **are** listed: they are ordinary
+sessions (see §3), and an empty one drops out on the `null` title anyway.
 
 **Drawer title flags.** A title can carry a prefix when one topic dominates the
 transcript, so the chat about that topic stays findable in a long drawer. The
@@ -152,15 +153,39 @@ stream, for as long as it takes.
 
 ## 3. Session continuity — the "it forgot what we were talking about" fix
 
-The panel mints a throwaway `agent:main:flyout-<timestamp>` key when you start a
-"new chat" or on some (re)launch paths. If the bridge honoured that key verbatim,
-each relaunch would strand the running conversation on a fresh, empty session.
+Continuity across relaunch is **disk state, not key rewriting**: `lastSession` in
+`$XDG_STATE_HOME/quickshell/openclaw-sidebar.json` records the chat you were on, and
+the panel reopens it. `isChatKey()` mirrors the bridge's `isChatSession()` so a
+cron/probe key that leaked into the state file is never restored (it would reopen
+blank on a session you can't even see in the drawer).
 
-So the bridge **pins** any `agent:main:flyout-<digits>` key back to the stable
-default (`agent:main:ai-flyout`) for chat turns. Deliberate switches to *named*
-sessions from the drawer are still honoured — only the ephemeral pattern is coerced.
-The panel mirrors the same "is this a real chat key?" test in `isChatKey()` so it
-never *persists* a throwaway/probe key as the last-open session (which would reopen blank).
+`✚ New chat` mints `agent:main:flyout-<timestamp>` and that key is used verbatim: the
+gateway creates the session on the first turn (`openclaw acp` runs without
+`--require-existing`), `/history` reads it back, and it appears in the drawer as soon
+as it has a message. **New chat means new chat** — a fresh context, reachable again
+from the drawer.
+
+> **Removed:** the bridge used to *pin* `agent:main:flyout-<digits>` back to
+> `agent:main:ai-flyout` for chat turns, to keep "one continuous brain" across
+> relaunches. Only the chat turn was pinned, never `/history`, so the two disagreed:
+> the messages landed in `ai-flyout` while `/history` looked up the ephemeral key,
+> missed, and returned `[]`. New chat therefore didn't give the agent a fresh context
+> (it only blanked the screen), and after a restart the panel reopened blank on the
+> ephemeral key with the conversation apparently lost. The relaunch case the pin was
+> added for is already solved by `lastSession` above, so the pin was redundant and
+> actively harmful.
+
+### Switching chats clears the transcript first
+
+`switchSession()` calls `chatModel.clear()` **before** `loadHistory()`, and so does
+`newChat()`. This is load-bearing, not tidiness: `loadHistory()` refuses to shrink the
+model (§4 — that guard is what stops a lagging store from eating an in-flight turn), so
+a switch that left ~2600 `ai-flyout` rows on screen would silently no-op into every
+shorter chat — header switched, transcript didn't, and the next send went to the new
+session while you were reading the old one's text. Clearing also detaches the streaming
+row index (`curIdx = -1`) so a turn still in flight on the session you left cannot
+overwrite a row of the transcript you just opened; it still completes and flushes to the
+store, so switching back shows it in full.
 
 ## 4. History is polled, not pushed — the "my replies never showed up" fix
 

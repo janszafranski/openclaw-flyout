@@ -58,8 +58,12 @@ ShellRoot {
         function lock(): void {
             root.shown = true;
             root.pinned = true;
-            Bridge.currentSession = Bridge.defaultSession;
-            Bridge.resetHistVersion();   // the cached version belongs to the chat we just left
+            // Go through switchSession, not a bare assignment to currentSession: the
+            // switch is what clears the outgoing transcript and detaches a turn still
+            // streaming on the chat we are leaving (it also resets the cached history
+            // version). Assigning the key alone left the previous chat's text on
+            // screen whenever it was longer, and its stream writing into this one.
+            Bridge.switchSession(Bridge.defaultSession);
             Bridge.reloadSoon();   // burst-reload: the terminal's last turn may still be flushing to SQLite
         }
         function widen(): void  { Config.toggleWidth() }

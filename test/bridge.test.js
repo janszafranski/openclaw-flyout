@@ -202,6 +202,12 @@ test('isChatSession lists real conversations', () => {
     'agent:main:mic-fixer',
     'agent:other:notes',
     'bare-key-with-no-agent-prefix',
+    // "✚ New chat" mints `flyout-<ts>`. These were hidden while the chat turn was
+    // pinned back to DEFAULT_SESSION, because the key then held nothing worth
+    // clicking. The pin is gone: they are ordinary sessions with their own
+    // history, and the drawer is the only way back to one. Empty ones still drop
+    // out on the null-title filter, so listing them costs nothing.
+    'agent:main:flyout-1758000000000',
   ]) {
     assert.equal(isChatSession(key), true, `${key} should be listed`);
   }
@@ -220,7 +226,8 @@ test('isChatSession hides internal and diagnostic sessions', () => {
     'agent:main:healthprobe',
     'agent:main:flytest',
     'agent:main:empty',
-    'agent:main:flyout-1758000000000',  // ephemeral "new chat" key
+    // `flyout-<ts>` itself is now listed (see the test above); a flyout- key that
+    // ALSO reads as diagnostic still is not.
   ]) {
     assert.equal(isChatSession(key), false, `${key} should be hidden`);
   }
