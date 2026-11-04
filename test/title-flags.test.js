@@ -315,6 +315,24 @@ function trackedFiles() {
   return out;
 }
 
+// Where the live config actually is, resolved from the SESSION — not from this
+// process's environment. An agent run exports HOME and XDG_CONFIG_HOME into a
+// throwaway /tmp tree, so the old `${XDG_CONFIG_HOME:-$HOME/.config}` rule
+// pointed this guard at an empty sandbox and it skipped itself — silently, and
+// precisely when an agent is the thing editing the repo. Same split as JAN-60.
+function liveConfigDir() {
+  if (process.env.OPENCLAW_FLYOUT_CONFIG_DIR) return process.env.OPENCLAW_FLYOUT_CONFIG_DIR;
+  const { execFileSync } = require('node:child_process');
+  const lib = path.join(__dirname, '..', 'tools', 'xdg-session-paths.sh');
+  try {
+    const root = execFileSync('bash', ['-c', `. ${JSON.stringify(lib)}
+      xdg_session_paths_resolve
+      printf %s "$XDGS_CONFIG_HOME"`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    if (root) return path.join(root, 'openclaw-flyout');
+  } catch (e) { /* no resolver (tarball), or no session to resolve from */ }
+  return null;
+}
+
 // This guard reads the tokens from the user's own config rather than listing
 // them, because a list of "words that must not appear in the repo" put *in* the
 // repo is the original bug wearing a different hat. With no config present there
@@ -323,9 +341,8 @@ test('no tracked file contains any token from the local title-flags config', t =
   const tracked = trackedFiles();
   if (!tracked) return t.skip('not a git checkout');
 
-  const home = process.env.HOME || '';
-  const live = process.env.OPENCLAW_FLYOUT_CONFIG_DIR
-    || path.join(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'openclaw-flyout');
+  const live = liveConfigDir();
+  if (!live) return t.skip('no session config root to resolve');
   let tokens;
   try {
     const cfg = JSON.parse(fs.readFileSync(path.join(live, 'title-flags.json'), 'utf8'));

@@ -84,10 +84,20 @@ tokens that identify it are personal — a matter reference, a firm, a person's
 name — so they are **config, not source**, and this repo ships none:
 
 ```
-~/.config/openclaw-flyout/title-flags.json     # private; OPENCLAW_FLYOUT_CONFIG_DIR
-                                               # or XDG_CONFIG_HOME relocates it
+<config root>/openclaw-flyout/title-flags.json   # private; never in the repo
 { "flags": [ { "prefix": "⚖", "threshold": 100, "tokens": ["…", "…"] } ] }
 ```
+
+The config root is the one **your session** resolves — `./install.sh --where`
+prints it, and it is not necessarily `~/.config`. `install.sh` pins whatever it
+resolved into the bridge's unit as `OPENCLAW_FLYOUT_CONFIG_DIR`, so the service
+reads the file the installer wrote instead of guessing from its own
+environment. That distinction is load-bearing: the bridge's fallback is
+`$XDG_CONFIG_HOME`, and a service started at login does not have it — the user
+manager comes up before the compositor imports it. Without the pin the flags
+silently do nothing after every reboot, which is how they went five weeks
+without being read once (JAN-60). To relocate the file deliberately, override
+`OPENCLAW_FLYOUT_CONFIG_DIR` in a unit drop-in.
 
 `config/title-flags.json.example` documents every field and is the empty default
 `install.sh` seeds. `loadTitleFlags()` reads the file **once at startup** — restart
@@ -508,8 +518,10 @@ bin/openclaw-ai-bridge.js        the bridge (Node)
 bin/openclaw-cli-chat.sh         ↗ CLI hand-off + reopen-on-exit
 bin/openclaw-dashboard.sh        open the Control UI with a token
 config/title-flags.json.example  drawer title-flag schema + empty default
-                                 (live copy: ~/.config/openclaw-flyout/title-flags.json)
-systemd/openclaw-ai-bridge.service  user service for the bridge
+                                 (live copy: <config root>/openclaw-flyout/title-flags.json
+                                  — ./install.sh --where prints the root)
+systemd/openclaw-ai-bridge.service  user service template; install.sh renders it
+                                 and pins OPENCLAW_FLYOUT_CONFIG_DIR
 quickshell/openclaw-sidebar/        the panel — see "Panel components" below
   shell.qml                      PanelWindow, IPC, keyboard claim; wires the rest
   Theme.qml / Config.qml         singletons: colours+metrics / paths+tunables

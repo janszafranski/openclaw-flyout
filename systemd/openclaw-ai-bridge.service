@@ -1,3 +1,13 @@
+#
+# install.sh renders this template: it inserts
+#
+#   Environment=OPENCLAW_FLYOUT_CONFIG_DIR=<the resolved config dir>
+#
+# into [Service]. Do not add that line here — the value is per-session and only
+# the installer knows it. The bridge falls back to $XDG_CONFIG_HOME, which a
+# service started at login does NOT have (the user manager comes up before the
+# compositor imports it), so without the pin the bridge reads a different
+# directory from the one the installer wrote to. See install.sh.
 [Unit]
 Description=OpenClaw AI bridge (OpenAI-compatible endpoint for the AI flyout)
 After=default.target

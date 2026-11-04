@@ -161,6 +161,15 @@ const SESSION_DB =
 
 // Per-user config the repo must never contain. See loadTitleFlags() below and
 // config/title-flags.json.example for the one file that lives here.
+//
+// OPENCLAW_FLYOUT_CONFIG_DIR is the path that is actually expected to be set:
+// install.sh resolves the session's config root and pins it into the unit, so
+// the bridge reads where the installer wrote. The XDG_CONFIG_HOME fallback is
+// for running the bridge by hand from a session shell — a service started at
+// login has no XDG_CONFIG_HOME at all (the user manager comes up before the
+// compositor imports it), so relying on it reads $HOME/.config no matter what
+// the session uses. That is JAN-60, and it is silent: the startup line below is
+// the only symptom.
 const CONFIG_DIR =
   process.env.OPENCLAW_FLYOUT_CONFIG_DIR ||
   `${process.env.XDG_CONFIG_HOME || `${process.env.HOME || '/root'}/.config`}/openclaw-flyout`;
@@ -614,8 +623,8 @@ function parseTranscript(raw) {
 // the topic are personal — a matter reference, a firm, a person's name — so they
 // live in a file this repo never ships and git never sees:
 //
-//   ~/.config/openclaw-flyout/title-flags.json       (OPENCLAW_FLYOUT_CONFIG_DIR
-//                                                     or XDG_CONFIG_HOME to move it)
+//   $OPENCLAW_FLYOUT_CONFIG_DIR/title-flags.json     (install.sh pins that
+//                                                     variable in the unit)
 //   { "flags": [ { "prefix": "⚖", "threshold": 100, "tokens": ["…", "…"] } ] }
 //
 // The shipped default is no flags at all; see config/title-flags.json.example.
