@@ -170,6 +170,51 @@ check_eq "migrating a path that does not exist is a no-op" "absent" \
 rm -rf "$W"
 echo
 
+# --- the installed service reads the directory the installer wrote to --------
+# JAN-60. Resolving the install destination from the session is necessary but
+# not sufficient: the bridge resolves its OWN config dir from $XDG_CONFIG_HOME
+# at startup, and a service started at login does not have that variable —
+# the user manager comes up before the compositor imports it. So the installer
+# wrote .config-ii/openclaw-flyout and the running bridge read
+# .config/openclaw-flyout, and the drawer title flags did nothing for five
+# weeks. Nothing failed: there is one startup line, and it names a path.
+#
+# The two halves are asserted against each other here, because that is the
+# property that was broken while every other test passed.
+echo "the bridge service reads where the installer writes:"
+W="$(mktemp -d "${TMPDIR:-/tmp}/xdgs-unit.XXXXXX")"
+if OPENCLAW_FLYOUT_REFERENCE_BUILD=1 \
+   XDG_SESSION_PATHS_HOME="$W" \
+   XDG_SESSION_PATHS_XDG_CONFIG_HOME="$W/config" \
+   XDG_SESSION_PATHS_XDG_DATA_HOME="$W/share" \
+   XDG_SESSION_PATHS_SYSTEMD_USER_DIR="$W/units" \
+   XDG_SESSION_PATHS_BIN_DIR="$W/bin" \
+   bash "$SELF/install.sh" >"$W/log" 2>&1; then
+    unit="$W/units/openclaw-ai-bridge.service"
+    # Where the install actually put the config the bridge has to read.
+    written="$([ -f "$W/config/openclaw-flyout/title-flags.json" ] \
+        && echo "$W/config/openclaw-flyout" || echo "NOT INSTALLED")"
+    # Where the installed unit tells the bridge to read it from.
+    pinned="$(sed -n 's/^Environment=OPENCLAW_FLYOUT_CONFIG_DIR=//p' "$unit" 2>/dev/null)"
+    check_eq "title-flags.json is installed under the resolved config root" \
+        "$W/config/openclaw-flyout" "$written"
+    check_eq "and the unit pins that exact directory" "$written" "$pinned"
+    # The negative control, and the actual JAN-60 bug: the rule the bridge
+    # falls back to when the unit does not pin anything. A login-started
+    # service has no XDG_CONFIG_HOME, so this is "$HOME/.config", which is NOT
+    # where the install went. Without the pin these two are the live mismatch.
+    check_ne "the unpinned login-time fallback is a different directory" \
+        "$W/.config/openclaw-flyout" "$pinned"
+    check_eq "the pin is a single line in [Service], not [Install]" "Service" \
+        "$(awk '/^\[/ { section = substr($0, 2, length($0) - 2) }
+                /^Environment=OPENCLAW_FLYOUT_CONFIG_DIR=/ { print section }' "$unit" \
+           2>/dev/null | paste -sd,)"
+else
+    bad "a reference install can be built" "$(tail -n 5 "$W/log" 2>/dev/null)"
+fi
+rm -rf "$W"
+echo
+
 # --- the vendored copies have not drifted ------------------------------------
 # This file is duplicated into every repo that installs for a session, because
 # they are separate repos with nothing shared between them. A comment asking

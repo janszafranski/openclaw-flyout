@@ -129,6 +129,14 @@ if [[ "$CHECK" == 1 ]]; then
   compare_tree "$WORK/config/quickshell/openclaw-sidebar" "$QS_DIR"
   compare_tree "$WORK/config/openclaw-flyout"             "$CFG_DIR"
   compare_tree "$WORK/share/openclaw-flyout/tray"         "$TRAY_DIR"
+  # The unit embeds the resolved config dir, so the reference's throwaway roots
+  # have to be rewritten to the real ones first — as with bin/ just below.
+  # $WORK/config before bare $WORK: the session's config root is not
+  # $XDGS_HOME/config.
+  if [[ -d "$WORK/units" ]]; then
+    find "$WORK/units" -type f -exec \
+      sed -i "s|$WORK/config|$XDGS_CONFIG_HOME|g; s|$WORK|$XDGS_HOME|g" {} +
+  fi
   compare_tree "$WORK/units"                              "$UNIT_DIR"
   # The launcher scripts embed the tray path, so compare them after rewriting
   # the reference's throwaway paths to the real ones.
@@ -165,6 +173,17 @@ if [[ "$CHECK" == 1 ]]; then
       STALE+=("$orphan is a stale unit systemd --user does not read")
     fi
   done
+  # The runtime half of the destination question, and the one that stayed broken
+  # after the config was moved to the right root: the bridge reads its config dir
+  # out of its own environment, and a login-started service has no
+  # XDG_CONFIG_HOME. Unless the unit pins $CFG_DIR, the running bridge looks
+  # somewhere other than where this installer writes, and says so in one startup
+  # line nobody reads.
+  if [[ -f "$UNIT_DIR/openclaw-ai-bridge.service" ]] \
+     && ! grep -qxF "Environment=OPENCLAW_FLYOUT_CONFIG_DIR=$CFG_DIR" \
+                    "$UNIT_DIR/openclaw-ai-bridge.service"; then
+    STALE+=("the bridge service does not pin OPENCLAW_FLYOUT_CONFIG_DIR=$CFG_DIR, so at login it reads its config from \$HOME/.config/openclaw-flyout instead and title flags do nothing — re-run ./install.sh")
+  fi
 
   # Autostart: the panel has to actually come up at login.
   if [[ "$(detect_de)" == hyprland ]]; then
@@ -338,8 +357,34 @@ fi
 # $XDGS_CONFIG_HOME/systemd/user: the manager starts at login, before the
 # session sets XDG_CONFIG_HOME, so its search path never moves with it. A unit
 # written under the session's config root is never enumerated.
+#
+# The unit also has to carry the config directory, for the same reason one step
+# further on. The bridge resolves its own config dir from $XDG_CONFIG_HOME, and
+# a service started at login does not have that variable at all: the manager
+# starts before the compositor imports it. Measured here on 4 Nov 2026 — every
+# login-started user service had HOME but no XDG_CONFIG_HOME, so the bridge fell
+# back to $XDGS_HOME/.config/openclaw-flyout while the installer wrote
+# $CFG_DIR, and the drawer title flags silently did nothing on every boot. The
+# one startup line that ever named the right root came from a manual restart out
+# of a session shell, which is why this read as "installed to the wrong place".
+# Pinning the resolved directory makes the service read exactly where the
+# install wrote, whatever the manager's environment happens to hold.
 log "Installing the bridge service into $UNIT_DIR"
-install -Dm644 "$SELF/systemd/openclaw-ai-bridge.service" "$UNIT_DIR/openclaw-ai-bridge.service"
+mkdir -p "$UNIT_DIR"
+# awk -v, not sed: $CFG_DIR is a path, and it must not be read as a replacement
+# pattern. Inserted after the [Service] header rather than after a particular
+# Environment= line, so adding one to the template cannot move the pin out of
+# its section.
+awk -v pin="Environment=OPENCLAW_FLYOUT_CONFIG_DIR=$CFG_DIR" '
+  { print }
+  /^\[Service\]$/ && !pinned { print pin; pinned = 1 }
+' "$SELF/systemd/openclaw-ai-bridge.service" > "$UNIT_DIR/openclaw-ai-bridge.service"
+chmod 644 "$UNIT_DIR/openclaw-ai-bridge.service"
+# A template whose [Service] header moved would render a unit with no pin and no
+# error, which is the silent failure this whole change is about.
+grep -qxF "Environment=OPENCLAW_FLYOUT_CONFIG_DIR=$CFG_DIR" \
+  "$UNIT_DIR/openclaw-ai-bridge.service" \
+  || die "could not pin OPENCLAW_FLYOUT_CONFIG_DIR into the unit — systemd/openclaw-ai-bridge.service has no [Service] section?"
 if [[ -z "$REFERENCE" ]]; then
   # xdg_session_systemctl_user, not bare systemctl: an installer run from a
   # detached shell has no bus address, and bare systemctl there fails in a way
