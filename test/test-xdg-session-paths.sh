@@ -170,5 +170,25 @@ check_eq "migrating a path that does not exist is a no-op" "absent" \
 rm -rf "$W"
 echo
 
+# --- the vendored copies have not drifted ------------------------------------
+# This file is duplicated into every repo that installs for a session, because
+# they are separate repos with nothing shared between them. A comment asking
+# people to keep the copies in step is not a mechanism, so this checks. Each
+# sibling is skipped when it is not present — a fresh clone of one repo should
+# not fail because the others are not checked out next to it.
+echo "vendored copies:"
+canonical="$(md5sum < "$LIB")"
+checked=0
+for sibling in "$SELF/../link2ctl/tools/xdg-session-paths.sh" \
+               "$SELF/../hermes-flyout/tools/xdg-session-paths.sh" \
+               "$SELF/../desktop-manager/scripts/xdg-session-paths.sh"; do
+    [ -r "$sibling" ] || continue
+    checked=$((checked + 1))
+    name="$(cd "$(dirname "$sibling")/.." && basename "$(pwd)")"
+    check_eq "$name's copy is identical" "$canonical" "$(md5sum < "$sibling")"
+done
+[ "$checked" -eq 0 ] && echo "  skip  no sibling repos checked out alongside this one"
+echo
+
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
