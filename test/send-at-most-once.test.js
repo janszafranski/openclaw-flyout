@@ -14,9 +14,11 @@
  * `GET /v1/models`, and the POST that carries the prompt gets no retry flags.
  *
  * The argv builders below are mirrors of shell.qml `pumpQueue()` /
- * `startChatPost()`; keep the two in sync (they are ~10 lines each). The live
- * cases then actually run curl against a stand-in bridge and count deliveries,
- * because the delivery count is the whole point of the change.
+ * `startChatPost()`; keep the two in sync (they are ~10 lines each), and
+ * `shell.qml itself ...` below re-reads the real QML so a revert there can't
+ * pass with stale mirrors. The live cases then actually run curl against a
+ * stand-in bridge and count deliveries, because the delivery count is the
+ * whole point of the change.
  *
  *   node --test test/
  */
@@ -25,6 +27,8 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
 const { execFile } = require('node:child_process');
 
 // --- mirrors of shell.qml ---------------------------------------------------
@@ -129,6 +133,35 @@ test('the preflight probe keeps the retry budget, and is idempotent', () => {
     'must be a side-effect-free GET — every retry of it is a re-send');
   assert.ok(!argv.includes('-d') && !argv.includes('-X'),
     'the probe must not carry a body or start a turn');
+});
+
+// --- the same two properties, read off the file the panel actually runs -----
+// The builders above are hand-copies, so on their own they stay green through a
+// revert of shell.qml — the drift the header asks us to avoid would pass CI.
+// This re-asserts against the QML itself, so the guard bites on the real file.
+const QML = fs.readFileSync(
+  path.join(__dirname, '..', 'quickshell', 'openclaw-sidebar', 'shell.qml'), 'utf8');
+
+// `<id>.command = [ ... ];` -> the quoted tokens in it. Computed elements
+// (root.base, payload) aren't literals, so the URL path is what survives.
+function commandTokens(id) {
+  const m = QML.match(new RegExp(id + '\\.command\\s*=\\s*\\[([\\s\\S]*?)\\];'));
+  assert.ok(m, `${id}.command = [...] not found in shell.qml`);
+  return [...m[1].matchAll(/"([^"]*)"/g)].map(x => x[1]);
+}
+
+test('shell.qml itself keeps the retry budget off the prompt POST', () => {
+  const probe = commandTokens('preflightProc');
+  assert.ok(probe.includes('/v1/models'), 'the probe must stay the side-effect-free GET');
+  assert.ok(probe.includes('--retry') && probe.includes('--retry-connrefused'),
+    'the bridge-restart tolerance must stay on the probe');
+
+  const post = commandTokens('chatProc');
+  assert.ok(post.includes('/v1/chat/completions'), 'matched the wrong block');
+  assert.deepStrictEqual(post.filter(a => a.startsWith('--retry')), [],
+    'a --retry* flag here re-sends the prompt and runs the turn again');
+  assert.ok(post.includes('-f'),
+    '-f/--fail so an HTTP error is an error, not a silent empty stream');
 });
 
 // --- the regression: a 5xx must not re-run the turn -------------------------
