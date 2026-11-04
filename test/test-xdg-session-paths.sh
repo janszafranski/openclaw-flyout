@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# Tests for tools/xdg-session-paths.sh.
+#
+# The point of this file is the negative controls. A resolver that always
+# answered "$HOME/.config" would pass any test that only checks the happy
+# path, and that is exactly the bug it exists to prevent — so most of what
+# follows asserts that a wrong answer is NOT produced, and the suite proves
+# it can bite by also running the old behaviour and watching it fail.
+#
+#   ./test/test-xdg-session-paths.sh
+set -uo pipefail
+
+SELF="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+LIB="$SELF/tools/xdg-session-paths.sh"
+
+PASS=0
+FAIL=0
+
+ok()   { PASS=$((PASS + 1)); printf '  ok    %s\n' "$1"; }
+bad()  { FAIL=$((FAIL + 1)); printf '  FAIL  %s\n' "$1"; printf '        %s\n' "$2"; }
+
+check_eq() { # check_eq <name> <expected> <actual>
+    if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "expected '$2', got '$3'"; fi
+}
+
+check_ne() { # check_ne <name> <forbidden> <actual>
+    if [ "$2" != "$3" ]; then ok "$1"; else bad "$1" "must not be '$2', but it is"; fi
+}
+
+# Resolve inside a clean bash with a controlled environment and print one
+# variable. env -i so no part of the caller's environment leaks in.
+resolve() { # resolve <var to print> [NAME=VALUE ...]
+    local want="$1"; shift
+    env -i PATH="$PATH" "$@" bash -c '
+        . "'"$LIB"'"
+        xdg_session_paths_resolve
+        eval "printf %s \"\$$1\""
+    ' _ "$want"
+}
+
+REAL_HOME="$(getent passwd "$(id -u)" | cut -d: -f6)"
+
+echo "xdg-session-paths, version $(sed -n 's/^XDG_SESSION_PATHS_VERSION=//p' "$LIB")"
+echo
+
+# --- the real home is found without trusting $HOME ---------------------------
+echo "the real home:"
+check_eq "found from the passwd database when HOME is unset" \
+    "$REAL_HOME" "$(resolve XDGS_HOME)"
+check_eq "found even when HOME points at a sandbox" \
+    "$REAL_HOME" "$(resolve XDGS_HOME HOME=/tmp/agent-sandbox-that-does-not-exist)"
+echo
+
+# --- the agent sandbox must never be chosen ----------------------------------
+# This is the JAN-78 failure in its exact shape: an agent run exports both
+# HOME and XDG_CONFIG_HOME into a throwaway /tmp tree. Anything derived from
+# those is deleted when the run ends, so neither may appear in a destination.
+echo "an agent sandbox environment:"
+SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/xdgs-sandbox.XXXXXX")"
+mkdir -p "$SANDBOX/config" "$SANDBOX/data"
+sandbox_env=(HOME="$SANDBOX"
+             XDG_CONFIG_HOME="$SANDBOX/config"
+             XDG_DATA_HOME="$SANDBOX/data")
+
+check_eq "XDGS_HOME ignores the sandbox HOME" \
+    "$REAL_HOME" "$(resolve XDGS_HOME "${sandbox_env[@]}")"
+for var in XDGS_CONFIG_HOME XDGS_DATA_HOME XDGS_SYSTEMD_USER_DIR XDGS_BIN_DIR; do
+    value="$(resolve "$var" "${sandbox_env[@]}")"
+    case "$value" in
+        "$SANDBOX"*) bad "$var is outside the sandbox" "got '$value', which is inside $SANDBOX" ;;
+        "$REAL_HOME"/*) ok "$var is under the real home ($value)" ;;
+        *) bad "$var is under the real home" "got '$value'" ;;
+    esac
+done
+rm -rf "$SANDBOX"
+echo
+
+# --- negative control: the behaviour this library replaces -------------------
+# If the old rule ("$HOME/.config", or "${XDG_CONFIG_HOME:-$HOME/.config}")
+# gave the same answer as the resolver, these tests would be worthless. Run
+# both rules against the sandbox environment and assert they DISAGREE.
+echo "negative control — the rules this library replaces:"
+SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/xdgs-sandbox.XXXXXX")"
+old_hardcoded="$(env -i PATH="$PATH" HOME="$SANDBOX" bash -c 'printf %s "$HOME/.config"')"
+old_honoured="$(env -i PATH="$PATH" HOME="$SANDBOX" XDG_CONFIG_HOME="$SANDBOX/config" \
+    bash -c 'printf %s "${XDG_CONFIG_HOME:-$HOME/.config}"')"
+resolved="$(resolve XDGS_CONFIG_HOME HOME="$SANDBOX" XDG_CONFIG_HOME="$SANDBOX/config")"
+check_ne 'the old "$HOME/.config" rule is caught'                 "$old_hardcoded" "$resolved"
+check_ne 'the old "${XDG_CONFIG_HOME:-...}" rule is also caught'  "$old_honoured"  "$resolved"
+rm -rf "$SANDBOX"
+echo
+
+# --- an unusable value in the environment is rejected, not propagated -------
+echo "unusable values:"
+check_ne "a config root outside the home is not used" \
+    "/etc/skel/.config" "$(resolve XDGS_CONFIG_HOME XDG_CONFIG_HOME=/etc/skel/.config)"
+check_ne "a relative config root is not used" \
+    ".config" "$(resolve XDGS_CONFIG_HOME XDG_CONFIG_HOME=.config)"
+check_ne "the home itself is not a config root" \
+    "$REAL_HOME" "$(resolve XDGS_CONFIG_HOME XDG_CONFIG_HOME="$REAL_HOME")"
+echo
+
+# --- overrides are honoured verbatim, including outside the home ------------
+# --check builds a reference install into a throwaway tree, so the override
+# must be taken as given even though no other input would be.
+echo "explicit overrides:"
+check_eq "config override" "/tmp/ref/config" \
+    "$(resolve XDGS_CONFIG_HOME XDG_SESSION_PATHS_XDG_CONFIG_HOME=/tmp/ref/config)"
+check_eq "data override" "/tmp/ref/share" \
+    "$(resolve XDGS_DATA_HOME XDG_SESSION_PATHS_XDG_DATA_HOME=/tmp/ref/share)"
+check_eq "systemd unit dir override" "/tmp/ref/units" \
+    "$(resolve XDGS_SYSTEMD_USER_DIR XDG_SESSION_PATHS_SYSTEMD_USER_DIR=/tmp/ref/units)"
+check_eq "bin override" "/tmp/ref/bin" \
+    "$(resolve XDGS_BIN_DIR XDG_SESSION_PATHS_BIN_DIR=/tmp/ref/bin)"
+check_eq "home override" "/tmp/ref" \
+    "$(resolve XDGS_HOME XDG_SESSION_PATHS_HOME=/tmp/ref)"
+echo
+
+# --- config and systemd units are resolved separately -----------------------
+# They are two different questions and a single variable cannot answer both:
+# the user manager's unit path is fixed at login, the session's config root is
+# not. On Jan's machine they genuinely differ, and that difference is the
+# whole reason this is split.
+echo "config root and systemd unit directory are independent:"
+units="$(resolve XDGS_SYSTEMD_USER_DIR)"
+config="$(resolve XDGS_CONFIG_HOME)"
+check_ne "the unit directory is not just <config root>/systemd/user" \
+    "$config/systemd/user" "$units"
+case "$units" in
+    */systemd/user) ok "the unit directory is a systemd user directory ($units)" ;;
+    *) bad "the unit directory looks like a systemd user directory" "got '$units'" ;;
+esac
+echo
+
+# --- migration ---------------------------------------------------------------
+echo "migration:"
+W="$(mktemp -d "${TMPDIR:-/tmp}/xdgs-migrate.XXXXXX")"
+. "$LIB"
+
+mkdir -p "$W/old/app"; echo keep > "$W/old/app/presets.json"
+xdg_session_paths_migrate "$W/old/app" "$W/new/app" "presets" >/dev/null
+check_eq "an orphaned config directory is moved" "keep" "$(cat "$W/new/app/presets.json" 2>/dev/null)"
+check_eq "and the old one is gone" "absent" \
+    "$([ -e "$W/old/app" ] && echo present || echo absent)"
+
+# A stopgap symlink pointing at the old root is the thing being replaced.
+mkdir -p "$W/old/sym"; echo payload > "$W/old/sym/file"
+mkdir -p "$W/new"; ln -s "$W/old/sym" "$W/new/sym"
+xdg_session_paths_migrate "$W/old/sym" "$W/new/sym" "config" >/dev/null
+check_eq "a stopgap symlink is replaced by the real directory" "directory" \
+    "$([ -L "$W/new/sym" ] && echo symlink || { [ -d "$W/new/sym" ] && echo directory || echo missing; })"
+check_eq "and the payload survived" "payload" "$(cat "$W/new/sym/file" 2>/dev/null)"
+
+# Real config already in the right place is the user's. Never clobbered.
+mkdir -p "$W/old/both" "$W/new/both"
+echo stale > "$W/old/both/file"; echo mine > "$W/new/both/file"
+xdg_session_paths_migrate "$W/old/both" "$W/new/both" "config" >/dev/null
+check_eq "existing config in the right root is not overwritten" "mine" "$(cat "$W/new/both/file")"
+
+# A symlink pointing somewhere else entirely is the user's own arrangement.
+mkdir -p "$W/old/other" "$W/elsewhere"; echo x > "$W/old/other/file"
+ln -s "$W/elsewhere" "$W/new/other"
+xdg_session_paths_migrate "$W/old/other" "$W/new/other" "config" >/dev/null
+check_eq "an unrelated symlink is left alone" "symlink" \
+    "$([ -L "$W/new/other" ] && echo symlink || echo replaced)"
+
+xdg_session_paths_migrate "$W/old/absent" "$W/new/absent" "config" >/dev/null
+check_eq "migrating a path that does not exist is a no-op" "absent" \
+    "$([ -e "$W/new/absent" ] && echo present || echo absent)"
+rm -rf "$W"
+echo
+
+printf '%s passed, %s failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]
