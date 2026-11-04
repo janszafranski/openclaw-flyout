@@ -1,0 +1,29 @@
+# CI for the openclaw flyout.
+#
+# Scope, deliberately: the bridge's pure functions and the shell-script syntax.
+# The QML load check (`make qml`) needs quickshell, which is not packaged for
+# Ubuntu runners — `tools/qml-load-check.sh` detects the missing `qs` and skips
+# itself rather than failing, so `make check` is green here while still being the
+# full gate on a developer machine. Run `make check` locally before pushing panel
+# changes; CI cannot catch a broken QML component for you.
+name: check
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # node --test and the bridge itself need no dependencies, so there is
+      # nothing to install and no lockfile to cache.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: make check
+        run: make check

@@ -735,15 +735,37 @@ async function mapPool(items, width, fn) {
   return out;
 }
 
+// Structurally machine-generated: a cron job, one of its runs, a hook or node
+// callback, or a sub-agent turn. None of these was ever a conversation a human
+// opened, on either side of the wire. No heuristics, nothing to tune — which is
+// why the panel is allowed to ask the same question locally (Bridge.qml's
+// isRestorableSession) without that becoming a second copy of isChatSession().
+function isInternalSessionKey(key) {
+  if (!key) return true;
+  return /:cron:|:run:|:hook:|:node:|:subagent:/.test(key);
+}
+
+// Throwaway diagnostic sessions: worth keeping out of the drawer, but still
+// perfectly restorable if you were on one.
+//
+// WORD-BOUNDED ON PURPOSE. This used to be an unanchored
+// /test|diag|probe|selftest|healthprobe|flytest|\bempty\b/i, which hid every
+// session whose name merely CONTAINED one of those words — `latest-notes`,
+// `protest-draft`, `diagnose-the-mic` were all silently unreachable from the
+// drawer with no way to tell why. `\b` treats `-` as a boundary, so
+// `flyout-diag` and `probe-1` still match while `latest-notes` does not.
+// `selftest`/`healthprobe`/`flytest` have no internal boundary, hence their own
+// alternatives. Pinned by test/bridge.test.js.
+const DIAGNOSTIC_NAME_RE = /\b(test|tests|diag|diagnostic|diagnostics|probe|selftest|healthprobe|flytest|empty)\b/i;
+
 // Which session keys are real, user-facing chats worth listing in the drawer.
-// Internal/derived sessions (cron jobs + their runs, throwaway probe/test keys)
-// are noise that "does nothing" when clicked.
+// This is the ONLY implementation of that question — /sessions applies it, so the
+// panel never has to, and cannot drift from it.
 function isChatSession(key) {
-  if (!key) return false;
-  if (/:cron:|:run:|:hook:|:node:|:subagent:/.test(key)) return false;
+  if (isInternalSessionKey(key)) return false;
   const name = key.replace(/^agent:[^:]+:/, '');
-  if (/test|diag|probe|selftest|healthprobe|flytest|\bempty\b/i.test(name)) return false;
-  if (/^flyout-\d/i.test(name)) return false;
+  if (DIAGNOSTIC_NAME_RE.test(name)) return false;
+  if (/^flyout-\d/i.test(name)) return false;   // ephemeral "new chat" keys
   return true;
 }
 
@@ -995,9 +1017,29 @@ const server = http.createServer((req, res) => {
   sendJson(res, 404, { error: { message: 'Not found' } });
 });
 
-server.listen(PORT, HOST, () => {
-  console.log(
-    `openclaw-ai-bridge listening on http://${HOST}:${PORT} ` +
-      `(chat -> default session ${DEFAULT_SESSION}; +/sessions +/history)`
-  );
-});
+// Only listen when run as a program. Requiring this file (test/bridge.test.js)
+// must not bind a port or touch the gateway — everything above is either a pure
+// function or lazily invoked from a request handler, so a bare require() has no
+// side effects beyond reading a few env vars. That is the whole reason the unit
+// tests need no fixtures, no server and no mocking.
+if (require.main === module) {
+  server.listen(PORT, HOST, () => {
+    console.log(
+      `openclaw-ai-bridge listening on http://${HOST}:${PORT} ` +
+        `(chat -> default session ${DEFAULT_SESSION}; +/sessions +/history)`
+    );
+  });
+}
+
+// ---- exports (unit tests only) ---------------------------------------------
+// The pure, string-in/string-out half of the bridge. These are the functions the
+// panel's correctness depends on and the ones that have historically drifted, so
+// they are the ones under test. Nothing else in the tree requires this module.
+module.exports = {
+  cleanContent,
+  isPureMachinery,
+  lastUserMessage,
+  parseTranscript,
+  isChatSession,
+  isInternalSessionKey,
+};
