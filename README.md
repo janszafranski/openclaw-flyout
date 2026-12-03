@@ -15,7 +15,7 @@ OpenClaw, **Claude Code** running locally, **LM Studio**, **LM Studio Bionic**,
 Gemini, OpenRouter, Groq, Hugging Face). Each keeps its own chats and its own
 accent colour, and the picker greys out whatever isn't running, with the reason.
 Anything OpenAI-compatible can be added in a few lines of JSON, no code — see
-[DOCUMENTATION.md §11](DOCUMENTATION.md).
+[DOCUMENTATION.md §13](DOCUMENTATION.md).
 
 Shell-agnostic: it runs as its own Quickshell instance (`qs -c openclaw-sidebar`),
 so it survives updates to whatever bar/desktop shell you use.

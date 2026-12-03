@@ -13,9 +13,10 @@ Two processes, one clean HTTP contract between them:
 
 ```
 ┌─────────────────────────┐        HTTP (127.0.0.1:8787)        ┌──────────────────────┐
-│  Quickshell panel        │  ── GET  /history?session=…  ────▶ │  openclaw-ai-bridge  │
-│  (shell.qml)             │  ── GET  /sessions           ────▶ │  (Node)              │
-│  view + input + IPC      │  ── POST /v1/chat/completions ───▶ │  data + turn exec    │
+│  Quickshell panel        │  ── GET  /history/version?…  ────▶ │  openclaw-ai-bridge  │
+│  (shell.qml)             │  ── GET  /history?session=…  ────▶ │  (Node)              │
+│  view + input + IPC      │  ── GET  /sessions           ────▶ │  data + turn exec    │
+│                          │  ── POST /v1/chat/completions ───▶ │                      │
 └─────────────────────────┘  ◀──  SSE stream  ────────────────  └──────────┬───────────┘
                                                                             │
                                               openclaw acp / openclaw agent │  sqlite3 -readonly
@@ -39,7 +40,8 @@ Two processes, one clean HTTP contract between them:
 ## 2. The bridge API
 
 ### `POST /v1/chat/completions`  (OpenAI-compatible, streaming)
-Body: standard OpenAI chat payload, plus an optional `"session": "<key>"`.
+Body: standard OpenAI chat payload, plus an optional `"session": "<key>"` and an
+optional `"agent": "<id>"` — which bot answers (default `openclaw`; see §13).
 Response: `text/event-stream` of `chat.completion.chunk` deltas.
 
 Two delta shapes are emitted:
@@ -50,9 +52,24 @@ Two delta shapes are emitted:
 
 Turn execution tries **`openclaw acp`** first (true token-by-token streaming over
 JSON-RPC on stdio). If ACP produces nothing or fails *before any text streamed*, it
-falls back to the one-shot **`openclaw agent --json`** path (with one retry on
-transient errors). If text already streamed and *then* the connection broke, the
-turn ends where it is — restarting would duplicate text.
+falls back to the one-shot **`openclaw agent --json`** path (with a retry on
+transient errors — see below). If text already streamed and *then* the connection broke,
+the turn ends where it is — restarting would duplicate text.
+
+### Retry budgets
+
+A failed turn is retried on two quite different budgets, because two quite different
+things go wrong:
+
+| cause | budget | why |
+|---|---|---|
+| **claim collision** — the gateway reports "already has an active turn claim" | `100 x 3s` ≈ 5 min | Not a failure. The flyout shares its gateway session with the main agent, so a message sent mid-turn is refused until that turn ends. It must be *waited out*: the old shared 16s budget was shorter than a normal agent turn, so an ordinary queued message exhausted its retries and surfaced "(no reply)". |
+| any other transient — gateway restart, failover, `ECONNREFUSED`, OOM kill | `8 x 2s` = 16s | A genuine blip that either clears in seconds or is not going to. Waiting 5 minutes on one helps nobody. |
+
+Both are env-overridable (`OPENCLAW_BRIDGE_CLAIM_RETRIES` / `_CLAIM_DELAY_MS`,
+`OPENCLAW_BRIDGE_RETRIES` / `_RETRY_DELAY_MS`). Exhausting the claim budget means the
+session is genuinely stuck rather than busy, so that message says so and points at
+`systemctl --user restart openclaw-gateway` instead of suggesting a resend.
 
 ### `GET /sessions`
 Returns real, user-facing chats (newest first) for the recent-chats drawer.
@@ -61,11 +78,96 @@ probe/test keys) are filtered out by `isChatSession()`. A session whose only
 content is bootstrap/harness preamble has a `null` title and is dropped too — the
 default flyout session is the one exception (always kept).
 
-### `GET /history?session=<key>`
-Returns `{ session, messages: [{role, content}, …] }`, already cleaned (see §1).
+**Drawer title flags.** A title can carry a prefix when one topic dominates the
+transcript, so the chat about that topic stays findable in a long drawer. The
+tokens that identify it are personal — a matter reference, a firm, a person's
+name — so they are **config, not source**, and this repo ships none:
+
+```
+<config root>/openclaw-flyout/title-flags.json   # private; never in the repo
+{ "flags": [ { "prefix": "⚖", "threshold": 100, "tokens": ["…", "…"] } ] }
+```
+
+The config root is the one **your session** resolves — `./install.sh --where`
+prints it, and it is not necessarily `~/.config`. `install.sh` pins whatever it
+resolved into the bridge's unit as `OPENCLAW_FLYOUT_CONFIG_DIR`, so the service
+reads the file the installer wrote instead of guessing from its own
+environment. That distinction is load-bearing: the bridge's fallback is
+`$XDG_CONFIG_HOME`, and a service started at login does not have it — the user
+manager comes up before the compositor imports it. Without the pin the flags
+silently do nothing after every reboot, which is how they went five weeks
+without being read once (JAN-60). To relocate the file deliberately, override
+`OPENCLAW_FLYOUT_CONFIG_DIR` in a unit drop-in.
+
+`config/title-flags.json.example` documents every field and is the empty default
+`install.sh` seeds. `loadTitleFlags()` reads the file **once at startup** — restart
+the bridge after editing it. `titleFor()` applies the first flag whose tokens hit
+`threshold` times across the whole transcript; that count is what stops a single
+passing mention in an unrelated chat from branding the whole session. Tokens are
+matched **literally** and case-insensitively, not as regexes, so nothing needs
+escaping and a malformed entry is skipped with a warning rather than taking the
+bridge down. The startup line reports a count and the path only: logging the
+tokens would put them straight back into journald, which is the same mistake as
+having them in the source.
+
+`titleFor()` is **cached on `(sessionId, updatedAt)`** and reads only the first
+`OPENCLAW_BRIDGE_TITLE_HEAD_ROWS` (40) transcript rows — a title comes from the
+first human message, so reading past it is waste. A *configured flag* is the one
+exception: "does this topic dominate?" is a whole-transcript question, so a flag
+costs one full read — on a cache miss only, and never on the `/history` path.
+
+### `GET /history?session=<key>[&limit=N]`
+Returns `{ session, version, limit, messages: [{role, content}, …] }`, already
+cleaned (see §1).
+
+`limit` is the number of **newest** messages to return, default 200 (`limit=0` or
+`limit=all` for the whole transcript, capped at 5000). It is a window, not a page:
+there is no offset, because the panel only ever shows the recent end. On a real
+store this is the difference between a 3.45 MB response and a ~300 KB one.
+
+`version` is the session's highest transcript `seq`, read in the *same* `sqlite3`
+invocation as the rows, so it can never disagree with the messages beside it.
+
+### `GET /history/version?session=<key>[&agent=<id>]`
+Returns `{ session, version }` and nothing else — 49 bytes, one indexed query
+(`MAX(seq)` over the `(session_id, seq)` primary key), no CLI spawn. This is what
+makes the panel's poll conditional; see §4. An unresolvable key is `version: -1`,
+not an error: a chat with no transcript yet is a normal state.
+
+For a store-backed agent (§13) the version is the chat file's **byte length**:
+the store is append-only, so it only ever grows, and one `stat()` answers the
+same question the `MAX(seq)` query does. Same contract, same `-1`, so the
+panel's poll needs no per-agent branch.
+
+### Caching
+
+`openclaw sessions list --json` is the only way to map a session *key* to the
+`sessionId` the transcript table is keyed by, and it costs **~2.1 s** because it
+boots a whole CLI. Calling it per request is what made `/history` and `/sessions`
+cost ~2.3–2.6 s each.
+
+It is cached **stale-while-revalidate**, not with a plain TTL: a plain TTL still
+hands one poll tick in every TTL the full 2.1 s bill. A caller gets whatever is
+cached, immediately; a stale cache schedules a refresh in the background for the
+next caller. Only two things ever wait for the CLI — the first request after
+startup (nothing to serve yet), and a lookup for a key that is *not in* the cache
+(a chat created seconds ago), which is rate-limited to one spawn per
+`OPENCLAW_BRIDGE_INDEX_MISS_MS` so an always-absent key can't re-spawn it per
+poll. `GET /sessions?fresh=1` opts into waiting.
+
+| env var | default | what |
+|---|---|---|
+| `OPENCLAW_BRIDGE_HISTORY_LIMIT` | `200` | `/history` messages when `limit` is unset |
+| `OPENCLAW_BRIDGE_INDEX_TTL_MS` | `30000` | age at which the session index refreshes behind you |
+| `OPENCLAW_BRIDGE_INDEX_MISS_MS` | `3000` | min gap between CLI spawns for an unknown key |
+| `OPENCLAW_BRIDGE_TITLE_HEAD_ROWS` | `40` | transcript rows read for a drawer title |
+
+Every transcript read is `execFile`, never `execFileSync`. The bridge carries
+in-flight SSE streams; a synchronous read blocks the event loop, and therefore the
+stream, for as long as it takes.
 
 ### `GET /agents`
-The bot picker's menu — see §11. Returns one row per agent with `label`, `accent`,
+The bot picker's menu — see §13. Returns one row per agent with `label`, `accent`,
 `icon`, `caps` and live `ready`/`reason`, and **nothing else**: no base URLs, no API
 keys, no CLI flags. `/sessions`, `/history` and the chat POST all take an optional
 `agent` id (default `openclaw`; the standard OpenAI `model` field works too), which
@@ -87,14 +189,70 @@ never *persists* a throwaway/probe key as the last-open session (which would reo
 
 **The gateway writes a completed turn to the SQLite store only when the turn
 finishes — and replies routinely take a minute or two.** The store has no change
-notification. So the flyout **polls** `/history` every few seconds while the panel
-is shown (`refreshTimer`, `running: root.shown`). A reply that lands two minutes
-after you sent it appears within one poll interval.
+notification. So the flyout **polls** every few seconds while the panel is shown
+(`refreshTimer`, `running: root.shown`). A reply that lands two minutes after you
+sent it appears within one poll interval.
 
-`loadHistory()` diffs the fetched list against the current model and **no-ops when
-nothing changed**, so polling never causes a flash and costs only one small
-`sqlite3 -readonly` read per tick. The read is `-readonly` so it can never block or
-corrupt a concurrent gateway write.
+### What a tick costs
+
+A tick is **conditional**. `pollHistory()` asks `/history/version` first and only
+fetches a transcript body when that number moved. At rest, that 49-byte probe is
+the entire cost of a tick.
+
+This used to be an unbounded `GET /history` every 3 s. Measured on a real store
+(2601 messages), each tick was **3.45 MB and ~2.3 s**, spawning both the
+`openclaw` CLI and `sqlite3`, with the whole 3.4 MB re-parsed in the QML render
+thread and diffed against a 2601-row `ListModel` — while a 2.3 s response raced a
+3 s timer. An earlier version of this section claimed a tick cost "one small
+`sqlite3 -readonly` read"; it did not, and the flash / scroll-snap-back /
+"repeated chunks" work-arounds in `loadHistory()` were mostly fighting that.
+
+| | before | after |
+|---|---|---|
+| tick at rest | 3.45 MB, ~2.3 s | 49 B, ~10 ms |
+| tick with a new turn | 3.45 MB, ~2.3 s | ~300 KB, ~30 ms |
+| `GET /sessions` | 2.3–2.6 s | ~1 ms warm |
+| process spawns per tick | 2 | 1 (`sqlite3`), 0 CLI |
+
+The read is still `-readonly`, so it can never block or corrupt a concurrent
+gateway write.
+
+### Guards
+
+- **In-flight guard.** `loadHistory()` and the version probe each refuse to start
+  while their own request is outstanding. At 2.3 s per request against a 3 s timer
+  the old code already nearly overlapped itself. A request that never completes
+  goes stale after 20 s so a killed bridge can't wedge the poll permanently.
+- **`root.busy`.** The poll pauses while a turn streams: the store lacks the
+  in-progress reply (written only on completion), and the version must *not* be
+  recorded from a body fetched mid-turn, or the poll would stop looking for the
+  very turn it's waiting on. `settleTimer` holds it off for a few seconds
+  afterwards so the finished reply has flushed before the next diff.
+- **Version is per session.** `switchSession()`, `newChat()`, the `lock` and
+  `clear` IPC calls all reset it, so the next tick always fetches a body rather
+  than trusting a number that belonged to a different chat.
+
+### Reconciling a *window*
+
+Because `/history` now returns the newest 200 messages rather than everything,
+`reconcileHistory()` is **tail-anchored**, not prefix-anchored: once a chat is
+longer than the window, the window no longer starts where the model does, and
+prefix diffing would simply stop updating. It finds the offset at which the window
+lines up with the model's tail (longest overlap wins) and then:
+
+- window sits inside the model, nothing past it → **no change**. This is what
+  protects your just-typed prompt and the streamed reply from being cleared while
+  the store is still behind.
+- window lines up and extends past it → **append the tail only**, which leaves
+  scroll position untouched. A `clear()`+refill on every poll is what used to snap
+  you back to the bottom when you scrolled up.
+- nothing lines up → history genuinely diverged (session switch, an edit rewrote
+  it) → **rebuild**.
+- an empty window is a **no-op**, so a transient bridge failure can't blank a
+  conversation.
+
+`test/reconcile.test.js` covers these; it mirrors the QML function, so keep the
+two in sync. Run them with `make check`.
 
 ## 5. Scroll-to-bottom — the "it opened at the top" fix
 
@@ -157,7 +315,143 @@ have rounded corners. Header/footer strips and the scallop fillets are **fully
 opaque black** on purpose — at the body's ~80% alpha the desktop behind bled through
 as grey lines/curves. If you change `gaps_out`, match `edgeGap` in `shell.qml`.
 
-## 11. The agent registry — switching the chat bot
+## 10. The keyboard claim — the "typing in the flyout opened the app launcher" fix
+
+The panel takes keyboard focus **on demand** (`WlrKeyboardFocus.OnDemand`): it gets the
+keyboard when you click into it, and never steals it just by being open. That is the correct
+setting, and it is still what the panel does.
+
+What it collides with is a desktop feature that assumes "no windows on this workspace" means
+"nobody is typing anywhere": the omarchy-launcher's *type-to-open* binds, which arm `a`–`z` and
+`0`–`9` while the workspace is bare so a plain letter opens the app launcher. A layer-shell
+panel is not a window, so the workspace still counted **zero** with this flyout open over it —
+and every character typed into the chat box also fired a bind, opening the launcher, which then
+took the keyboard and the rest of the sentence.
+
+Neither side could fix this alone. Hyprland's Lua API can report a layer's interactivity
+(`none` / `exclusive` / `on_demand`) but offers no way to ask *which* surface currently holds
+the keyboard, so the gate cannot tell an on-demand panel that has been clicked into from one
+sitting idle — and treating every on-demand panel as "busy" would have disabled type-to-open
+permanently, since this flyout is pinned open all day.
+
+So the panel that holds the keyboard says so, in a file:
+
+```
+$XDG_RUNTIME_DIR/omarchy-launcher.kb-claim    our layer namespace, or empty
+```
+
+`kbClaimProbe` in `shell.qml` watches `Window.active` — true exactly while the compositor has
+handed this surface the keyboard, driven by `wl_keyboard.enter`/`leave` — and writes or blanks
+the claim through `kbClaimFile`. The gate honours a claim only while a layer with that namespace
+is actually mapped, so dying while focused cannot leave type-to-open switched off for the rest
+of the session.
+
+The other end lives in `~/.config/hypr/hyprland.lua`, in the `>>> type-to-open >>>` block. The
+flyout has no dependency on it: with no launcher installed, the claim file is simply written and
+never read.
+
+---
+
+## 11. Structured questions — the "the popup hangs and I have to reboot" fix
+
+ACP is bidirectional. Mid-turn the agent can send the *client* a request and block on the
+answer. The bridge already handles one of those (`session/request_permission`, auto-approved —
+see §2), but there is a second: an **elicitation**, the structured-input request behind
+AskUserQuestion. The agent asks a question with a list of clickable options and waits for an
+option id back on the JSON-RPC correlation id.
+
+The flyout cannot answer one. Its wire format to the panel is an OpenAI-style SSE stream of text
+chunks — there is no channel for "draw these four buttons, and when one is clicked return its id
+against request 42". So the handler used to fall through to its default reply:
+
+```json
+{ "id": 42, "error": { "code": -32601, "message": "not supported" } }
+```
+
+which looks correct and is the whole bug. A JSON-RPC *error* is not an answer to an elicitation:
+the SDK-side call stays pending and keeps waiting. The turn stops dead — no tokens, no error, no
+completion — until the SDK's own **15-minute elicitation timeout** fires. From the panel it is
+indistinguishable from a hung machine, which is why it got rebooted.
+
+The fix is to treat an elicitation as *answerable in prose*, and never leave it pending:
+
+1. **Detect it.** `isElicitationRequest` matches the method name (`elicit`, `request_input`,
+   `ask_user`, `question`, …), and falls back to the payload *shape* — a `questions` or `options`
+   array, a `requestedSchema`, a `form`/`url` mode — because builds differ on the method name and
+   an unrecognised request is exactly the hang. The shape fallback explicitly refuses
+   `session/request_permission`, which also carries an `options` array and has its own
+   auto-approve path above this branch; claiming it here would decline every tool permission.
+2. **Show it.** `renderElicitation` flattens the payload into ordinary markdown — the question in
+   bold, options as a numbered list with their descriptions — prefixed with a line telling the
+   reader why it arrived as text and that they can just reply normally. It emits as a `content`
+   event, so it lands in the transcript like any other assistant text.
+3. **Resolve it immediately.** `elicitationDecline` sends a *successful* result carrying both
+   `action: 'decline'` (the ACP elicitation shape) and `outcome: { outcome: 'cancelled' }` (the
+   permission-style shape), so whichever field the runtime reads, the call unblocks. The model
+   sees a declined question and carries on in plain text — which it is perfectly good at.
+
+The net effect: the question still reaches Jan, the answer still reaches the model, and the turn
+cannot hang. The round trip is just one extra chat message instead of a button click.
+
+Rendering runs mid-turn on whatever the model sent, so it is written not to throw; the call site
+also wraps it in a `try` so that even a throw cannot stop the decline from being sent. Losing the
+question text is survivable, losing the decline is the hang. `test/elicitation.test.js` pins both
+halves down, including the `request_permission` misfire.
+
+---
+
+## 12. The chat send is at-most-once — the "it ran my prompt six times" fix
+
+A send is **two** curl runs, and only the first one may be retried.
+
+```
+pumpQueue()      curl --retry 5 --retry-connrefused --retry-delay 2 GET /v1/models
+                   |  idempotent probe: carries no prompt, starts no turn
+                   v
+startChatPost()  curl -N -f -X POST /v1/chat/completions   <- no --retry* at all
+```
+
+**Why.** The panel streams its turn through `curl` because QML's
+`XMLHttpRequest` buffers the whole response and can't render SSE token-by-token
+(§1). That puts the retry policy in curl's hands — and `--retry` does **not**
+mean "retry only before delivery". Per `man curl`, its *transient* set includes
+HTTP **408, 429, 500, 502, 503, 504**, every one of which the bridge can only
+answer with *after* it has accepted the POST. So a bridge that 503s — e.g. while
+restarting, or hitting the claim-collision path — made curl re-send the same
+prompt, and the agent, which has shell and filesystem tools, **ran the turn
+again each time**. A "delete the old exports" prompt is not safe to run six
+times.
+
+Measured against a stand-in bridge that accepts the POST and replies 503:
+
+| POST flags | deliveries |
+|---|---|
+| `--retry 5 --retry-connrefused --retry-all-errors` | 6 |
+| `--retry 5 --retry-connrefused` (dropping `--retry-all-errors` alone) | **6** |
+| no `--retry*` flags, behind the probe | **1** |
+
+Dropping `--retry-all-errors` fixed the dropped-socket case and left the 5xx
+case wide open — that flag was never what made a 5xx retry.
+
+**What the probe buys.** The retry budget still exists, it just sits on a
+request that is free to re-send. `GET /v1/models` is a constant JSON response
+(~0.5 ms against the live bridge), so the extra round-trip is noise next to a
+turn. A bridge that is down at send time and comes up a few seconds later is
+still waited out silently instead of showing a dead "Can't reach the bridge"
+screen, which is what the retry was added for in the first place.
+
+**`-f` on the POST.** Without it curl exits 0 on a 503, and the empty stream
+renders as `(no reply)` — which reads like "the agent had nothing to say" and
+invites the user to re-send by hand, re-creating the duplicate turn the flags no
+longer can. With `-f` an HTTP error is exit 22 and says so, and the decision to
+re-send stays with the user. The two failure messages are deliberately
+different: the probe failing means **nothing was sent**, the POST failing means
+the prompt **was** sent once and was not retried.
+
+Pinned by `test/send-at-most-once.test.js` (argv shape, the 503 delivery count,
+and the bridge-restart case).
+
+## 13. The agent registry — switching the chat bot
 
 The name at the top of the panel is a **picker**. It changes which bot answers.
 The registry ships 32 built-in agents in four families:
@@ -362,12 +656,47 @@ curl -s 127.0.0.1:8787/agents | jq                       # what's available, and
 bin/openclaw-ai-bridge.js        the bridge (Node) — also the agent registry
 bin/openclaw-cli-chat.sh         ↗ CLI hand-off + reopen-on-exit
 bin/openclaw-dashboard.sh        open the Control UI with a token
-config/agents.json.example       agent-registry overrides (see §11)
-systemd/openclaw-ai-bridge.service  user service for the bridge
+config/agents.json.example       agent-registry overrides (see §13)
+                                 (live copy: <config root>/openclaw-flyout/agents.json)
+config/title-flags.json.example  drawer title-flag schema + empty default
+                                 (live copy: <config root>/openclaw-flyout/title-flags.json
+                                  — ./install.sh --where prints the root)
+systemd/openclaw-ai-bridge.service  user service template; install.sh renders it
+                                 and pins OPENCLAW_FLYOUT_CONFIG_DIR
 quickshell/openclaw-sidebar/
   shell.qml                      the panel
   icons/                         launcher icons
   shortcuts.json.example         starter launcher set (copied to shortcuts.json on install)
 install.sh / uninstall.sh        per-user deploy / remove
 Makefile                         thin wrapper: make install / uninstall / check
+test/                            unit tests (node --test), run by make check
+  elicitation.test.js            structured-question handling (§11)
+  send-at-most-once.test.js      the chat send's delivery count (§12)
+  title-flags.test.js            drawer title flags, and that no token is in the repo
+  reconcile.test.js              history window reconciliation (§4)
+  poll-protocol.check.js         the history poll's request shape (§4)
 ```
+
+### Installing over a drifted deployment
+
+`install.sh` overwrites the bridge and `shell.qml` in place, and those are exactly the two
+files you end up hand-editing while debugging. That cost real work once — an install on
+30 Sep 2026 dropped five weeks of uncommitted live-only bridge fixes (the two described in
+§11 and in *Retry budgets* above), recoverable only because a hand-made backup happened to
+be next to them.
+
+So the deploy is guarded. If an installed file differs from the checkout, a
+`<file>.local-<timestamp>` copy is saved before it is written over; and if it is also
+*newer* than the checkout — the signature of a hand-edit the repo does not have yet — the
+install **stops** rather than overwriting it. Reconcile into the repo first, diffing against
+the saved copy, then re-run. `OPENCLAW_FLYOUT_FORCE=1 ./install.sh` proceeds regardless, and
+still takes the backup.
+
+The compositor config is guarded the same way, and for a sharper reason: the installer
+appends a `Super+O` bind, but on a machine running a second panel that key may already be
+taken (it was — by another flyout — and OpenClaw had been hand-bound to `Super+SHIFT+O`
+instead). The old check only looked for the installer's own `>>> openclaw-flyout >>>`
+marker, so a hand-wired config looked unconfigured and the block was appended on top,
+producing a second conflicting bind on a key the user never chose. Any mention of
+`openclaw-sidebar` in `hyprland.lua` now counts as "already wired" and the file is left
+untouched.

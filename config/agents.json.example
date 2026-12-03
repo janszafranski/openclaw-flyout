@@ -29,7 +29,7 @@
     "For kind 'cli': bin, args, resumeArgs, stream ('text' | 'codex' | 'opencode'), cwd, env,",
     "extraArgs, authFile + authHint. '{prompt}' in args means the CLI wants the prompt in argv",
     "instead of on stdin; '{session}' in resumeArgs is the conversation to continue.",
-    "See DOCUMENTATION.md §11."
+    "See DOCUMENTATION.md §13."
   ],
 
   "agents": [
@@ -40,7 +40,7 @@
       "params": { "temperature": 0.3 }
     },
     {
-      "_note": "Let Claude Code actually change files from the panel, point it at a project, and make it the agent the panel opens on. Read the warning in DOCUMENTATION.md §11 before widening the tools: anything local that can reach the bridge can then drive them.",
+      "_note": "Let Claude Code actually change files from the panel, point it at a project, and make it the agent the panel opens on. Read the warning in DOCUMENTATION.md §13 before widening the tools: anything local that can reach the bridge can then drive them.",
       "id": "claude-code",
       "allowedTools": "Read,Glob,Grep,Edit,Write,Bash,WebSearch,WebFetch",
       "permissionMode": "acceptEdits",

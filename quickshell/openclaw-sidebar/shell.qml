@@ -348,6 +348,9 @@ ShellRoot {
         root.currentSession = root.rememberedSession(id);
         root.agentTermCmd = "";
         chatModel.clear();
+        // The cached transcript version belongs to the bot we just left, and is
+        // only ever compared against the version THIS bot reports.
+        root.resetHistVersion();
         if (typeof list !== "undefined") list.stickToBottom = true;
         root.rememberSession(id, root.currentSession);
         root.loadHistory(root.currentSession);
@@ -489,12 +492,34 @@ ShellRoot {
             root.activity = "";
             if (root.curIdx >= 0 && root.streamBuf.length === 0)
                 chatModel.set(root.curIdx, { "role": "assistant",
-                    "content": exitCode === 0 ? "(no reply)"
-                        : "**Can't reach the bridge.** Is `openclaw-ai-bridge.service` running? (curl exit " + exitCode + ")" });
+                    "content": root.sendFailureText(exitCode) });
             root.loadSessions();   // refresh recent-chats
             settleTimer.restart(); // hold the history poll off until the turn flushes
             root.pumpQueue();      // send next queued message, if any
         }
+    }
+
+    // What to show when the POST that carried the prompt produced no assistant
+    // text. Only ever called for the delivered request, so it can say "sent".
+    function sendFailureText(exitCode) {
+        if (exitCode === 0) return "(no reply)";
+        // 22 = -f/--fail: the bridge answered, with an HTTP error status. It is
+        // up, it just refused this turn (e.g. a 503 while restarting). Curl is
+        // deliberately not retrying that for us — see pumpQueue() — so say so
+        // plainly and leave the decision to re-send with the user.
+        if (exitCode === 22)
+            return "**The bridge refused this turn** (HTTP error). The prompt was sent once and not retried — send it again if you want to retry.";
+        return "**Can't reach the bridge.** Is `openclaw-ai-bridge.service` running? (curl exit " + exitCode + ")";
+    }
+
+    // Preflight failure wording. Distinct from sendFailureText() on purpose: the
+    // prompt never left the machine here, and an exit 22 on the probe means the
+    // bridge is answering but rejecting us (e.g. the loopback guard), not that a
+    // turn was refused.
+    function preflightFailureText(exitCode) {
+        if (exitCode === 22)
+            return "**The bridge rejected the connection** (HTTP error on `/v1/models`). Nothing was sent.";
+        return "**Can't reach the bridge.** Is `openclaw-ai-bridge.service` running? (curl exit " + exitCode + ")";
     }
 
     // --- claudebar poller: one-shot `claudebar --json`, parsed on exit ---
@@ -531,10 +556,13 @@ ShellRoot {
     }
     Timer {
         id: cbTimer
-        // Refresh every 90s — but only while the selected agent actually spends the
-        // Claude plan. On a local model the strip is hidden, so polling for it would
-        // be a subprocess every 90s for a number nobody can see.
-        interval: 90000; repeat: true; running: root.agentUsage
+        // Only while the panel is SHOWN, like refreshTimer, and only while the
+        // selected agent actually spends the Claude plan. `running: true` meant
+        // this spawned `claudebar` every 90s for the whole login session, panel
+        // open or not, to refresh a strip nobody was looking at — and on a local
+        // model the strip is hidden, so polling for it would be a subprocess
+        // every 90s for a number nobody can see.
+        interval: 90000; repeat: true; running: root.shown && root.agentUsage
         triggeredOnStart: true
         onTriggered: { root.cbBuf = ""; cbProc.running = true; }
     }
@@ -575,6 +603,9 @@ ShellRoot {
 
     // On startup fetch the agent list, history + recent chats. The bridge (systemd)
     // may not be up yet at login, so retry a few times until data arrives, then stop.
+    // This overlaps refreshTimer's triggeredOnStart if the panel opens at login;
+    // loadHistory()'s in-flight guard collapses that into one fetch (it used to be
+    // two concurrent 3.4 MB ones).
     property int bootTries: 0
     Timer {
         id: bootTimer
@@ -602,10 +633,14 @@ ShellRoot {
     // when the turn COMPLETES — and replies routinely take ~2 MINUTES. A short
     // burst after open therefore gave up long before the reply landed, so the
     // flyout showed the user's message but never the response. Instead, keep
-    // reloading every few seconds for as long as the panel is shown: a reply that
-    // finishes 2 min later appears within one poll interval. `loadHistory` diffs
-    // against the model and no-ops when unchanged, so this never flashes and is
-    // cheap (one small SQLite read). The poll only runs while `root.shown`.
+    // polling every few seconds for as long as the panel is shown: a reply that
+    // finishes 2 min later appears within one poll interval.
+    //
+    // A tick is CONDITIONAL — `pollHistory` asks /history/version (49 bytes, one
+    // indexed query) and only fetches a transcript body when that number moved.
+    // At rest that is the whole cost of a tick. It used to be an unbounded
+    // /history: 3.45 MB and ~2.3 s per tick, re-parsed in the render thread,
+    // which is what the flash/scroll-snap work-arounds below were really fighting.
     function reloadSoon() { root.loadHistory(root.currentSession); }
     Timer {
         id: refreshTimer
@@ -619,8 +654,8 @@ ShellRoot {
                                             // settleTimer holds the poll off briefly
                                             // after a turn so the just-finished reply
                                             // has flushed to SQLite before we diff.
-        triggeredOnStart: true         // reload immediately on show, then every 3s
-        onTriggered: root.loadHistory(root.currentSession)
+        triggeredOnStart: true         // poll immediately on show, then every 3s
+        onTriggered: root.pollHistory(root.currentSession)
     }
     // After a streamed turn ends, wait for the gateway to flush it to SQLite before
     // re-enabling the poll — otherwise the first post-turn diff wipes the reply that
@@ -651,6 +686,7 @@ ShellRoot {
             // panel would query that key against whichever bot was selected.
             if (root.currentAgent !== "openclaw") root.switchAgent("openclaw");
             root.currentSession = "agent:main:ai-flyout";
+            root.resetHistVersion();
             root.reloadSoon();   // burst-reload: the terminal's last turn may still be flushing to SQLite
         }
         function widen(): void  { root.panelWidth = (root.panelWidth >= 620 ? 480 : 620) }
@@ -659,7 +695,10 @@ ShellRoot {
         function agent(id: string): void { if (root.hasAgent(id)) root.switchAgent(id); else root.loadAgents() }
         // Toggle the agent picker drawer.
         function agents(): void { root.agentsOpen = !root.agentsOpen; if (root.agentsOpen) { root.sessionsOpen = false; root.loadAgents() } }
-        function clear(): void  { chatModel.clear() }
+        // Emptying the model without forgetting the version would leave the poll
+        // (which only fetches a body when the version MOVES) with nothing to do,
+        // so the panel would stay blank until the next turn.
+        function clear(): void  { chatModel.clear(); root.resetHistVersion() }
         function reload(): void { root.loadHistory(root.currentSession); root.loadSessions() }  // re-sync after CLI edits
     }
 
@@ -699,76 +738,149 @@ ShellRoot {
     // dropped server-side in parseTranscript(). So this is a thin loader — no
     // client-side cleaning to keep in sync with the bridge.
 
-    function loadHistory(key) {
+    // How many messages to ask the bridge for. Unbounded used to mean a 3.45 MB
+    // body parsed in the render thread every 3 s on a long chat; this is a
+    // WINDOW on the newest messages, which is why the reconcile below is
+    // tail-anchored rather than prefix-anchored.
+    readonly property int histLimit: 200
+
+    // ---- poll bookkeeping --------------------------------------------------
+    // The poll first asks /history/version (49 bytes, one indexed query) and only
+    // fetches a body when the number moved. At rest that is the entire cost of a
+    // tick. Both requests carry an in-flight guard: at 2.3 s/req against a 3 s
+    // timer the old code already nearly overlapped itself, and a slower box or a
+    // bigger transcript piled requests up.
+    property bool histInFlight: false
+    property double histInFlightAt: 0
+    property bool verInFlight: false
+    property double verInFlightAt: 0
+    // Last version we actually APPLIED, and the session it belongs to. Cleared on
+    // a session switch so the next tick always fetches a body.
+    property int  histVersion: -1
+    property string histVersionKey: ""
+    // A request that never reaches DONE (bridge killed mid-response) must not
+    // wedge the guard forever.
+    readonly property int histStaleMs: 20000
+
+    function histBusy(flag, since) { return flag && (Date.now() - since) < root.histStaleMs; }
+
+    // Forget the cached version so the next poll re-fetches a body. Call whenever
+    // the session changes underneath us.
+    function resetHistVersion() { root.histVersion = -1; root.histVersionKey = ""; }
+
+    // Conditional poll tick: cheap version probe, body only when it changed.
+    function pollHistory(key) {
+        if (root.histVersionKey !== key) { root.loadHistory(key); return; }
+        if (root.histBusy(root.verInFlight, root.verInFlightAt)) return;
+        if (root.histBusy(root.histInFlight, root.histInFlightAt)) return;
+        root.verInFlight = true;
+        root.verInFlightAt = Date.now();
         var xhr = new XMLHttpRequest();
-        xhr.open("GET", root.base + "/history?session=" + encodeURIComponent(key)
+        xhr.open("GET", root.base + "/history/version?session=" + encodeURIComponent(key)
                         + "&agent=" + encodeURIComponent(root.currentAgent));
         xhr.onreadystatechange = function() {
-            if (xhr.readyState !== XMLHttpRequest.DONE || xhr.status !== 200) return;
+            if (xhr.readyState !== XMLHttpRequest.DONE) return;
+            root.verInFlight = false;
+            if (xhr.status !== 200) return;
             try {
                 var d = JSON.parse(xhr.responseText);
+                // Only the session we asked about, and only if it moved.
+                if (d.session === key && d.version !== root.histVersion) root.loadHistory(key);
+            } catch (e) { /* ignore */ }
+        };
+        xhr.send();
+    }
+
+    // Reconcile a WINDOW of the newest messages against chatModel. `next` and the
+    // model both end at "newest", but the model may hold optimistic rows the store
+    // hasn't got yet, and (once the chat is longer than histLimit) the window no
+    // longer starts where the model does. So find the offset at which the window
+    // lines up with the model's tail, then append only what's past it:
+    //   - window sits inside the model, nothing past it -> no change (store lags,
+    //     or we're already up to date). This is what protects the just-typed
+    //     prompt and the streamed reply from being clear()ed away.
+    //   - window lines up and extends past the model     -> append the tail only,
+    //     which leaves scroll position untouched. A clear()+refill of a 200-row
+    //     model resets the viewport on every poll — the "scroll up, snap back,
+    //     repeated chunks" bug.
+    //   - no alignment at all                            -> history genuinely
+    //     diverged (session switch, an edit rewrote it): clear() and refill.
+    // Returns true if the model changed.
+    function reconcileHistory(next) {
+        var c = chatModel.count;
+        var n = next.length;
+        if (c === 0) {
+            for (var f = 0; f < n; f++) chatModel.append(next[f]);
+            return n > 0;
+        }
+        // Snapshot the model once: ListModel.get() mints a JS wrapper per call, and
+        // the alignment search below is O(c*n) in the worst case. c reads, then
+        // plain string compares.
+        var cur = [];
+        for (var s = 0; s < c; s++) { var r = chatModel.get(s); cur.push(r.role); cur.push(r.content); }
+        // Smallest offset wins, which is the longest overlap, which is the most
+        // conservative read of "these are the same conversation".
+        for (var o = 0; o < c; o++) {
+            var overlap = Math.min(n, c - o);
+            var ok = true;
+            for (var i = 0; i < overlap; i++) {
+                if (cur[2 * (o + i)] !== next[i].role || cur[2 * (o + i) + 1] !== next[i].content) { ok = false; break; }
+            }
+            if (!ok) continue;
+            if (n <= overlap) return false;              // fully contained -> nothing new
+            for (var a = overlap; a < n; a++) chatModel.append(next[a]);
+            return true;
+        }
+        chatModel.clear();
+        for (var k = 0; k < n; k++) chatModel.append(next[k]);
+        return true;
+    }
+
+    function loadHistory(key) {
+        if (root.histBusy(root.histInFlight, root.histInFlightAt)) return;
+        root.histInFlight = true;
+        root.histInFlightAt = Date.now();
+        var xhr = new XMLHttpRequest();
+        xhr.open("GET", root.base + "/history?session=" + encodeURIComponent(key)
+                        + "&agent=" + encodeURIComponent(root.currentAgent)
+                        + "&limit=" + root.histLimit);
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState !== XMLHttpRequest.DONE) return;
+            root.histInFlight = false;
+            if (xhr.status !== 200) return;
+            try {
+                var d = JSON.parse(xhr.responseText);
+                // A reply for a session we've since switched away from must not be
+                // applied to the one now on screen.
+                if (d.session !== key || key !== root.currentSession) return;
                 // The ↗ hand-off command for THIS chat, resolved by the bridge (for
                 // Claude Code it carries the CLI session id, so the terminal picks up
                 // the same conversation). Empty for agents with nothing to hand off to.
                 root.agentTermCmd = d.terminalCmd || "";
-                // Build the list first, then diff against what's already shown —
-                // only rebuild the model if it actually changed. The live poll
-                // fires loadHistory every few seconds; without this diff every
-                // call would clear()+refill and the panel would FLASH.
                 var next = [];
                 for (var i = 0; i < d.messages.length; i++) {
                     var m = d.messages[i];
                     next.push({ "role": m.role, "content": m.content });
                 }
-                // RESTORE-AFTER-RELOAD must win over the busy/shrink guards. If
-                // Quickshell hot-reloads mid-turn, a fresh empty model gets only the
-                // in-flight turn appended (~1-2 rows) while the store holds the WHOLE
-                // transcript. That's not the clobber case — it's the opposite — so we
-                // MUST adopt the store here even while busy. Detect it: the store has
-                // many MORE messages than we're showing. (Threshold 4 leaves headroom
-                // for a normal streaming turn's own rows.)
+                // RESTORE-AFTER-RELOAD must win over the busy guard. If Quickshell
+                // hot-reloads mid-turn, a fresh empty model gets only the in-flight
+                // turn appended (~1-2 rows) while the store holds the whole window.
+                // That's not the clobber case — it's the opposite — so we MUST adopt
+                // the store here even while busy. (Threshold 4 leaves headroom for a
+                // normal streaming turn's own rows.)
                 var restoring = (next.length >= chatModel.count + 4);
-                // NEVER clobber optimistic local state with a lagging store. The
-                // gateway writes a turn to SQLite only on completion, so between
-                // "user hits send" and "reply flushed" the store has FEWER messages
-                // than we're showing (the just-typed prompt + streaming reply live
-                // only in chatModel). Applying that snapshot would clear() them —
-                // that's why the question AND the prior reply vanished. So bail while
-                // a turn is in flight, and never shrink: only adopt the store when it
-                // has caught up (>= what we show). A genuine session SWITCH clears the
-                // model first, so count 0 there still loads fine. EXCEPT when we're
-                // restoring the full transcript after a reload (see above).
+                // Otherwise bail while a turn is in flight: the gateway writes a turn
+                // to SQLite only on completion, so between "user hits send" and "reply
+                // flushed" the store is BEHIND what we show. reconcileHistory() treats
+                // that as "contained, no change", but there is no point paying for the
+                // diff — and the version must NOT be recorded, or we'd stop polling
+                // for the very turn we're waiting on.
                 if (root.busy && !restoring) return;
-                if (next.length < chatModel.count) return;
-                var changed = (next.length !== chatModel.count);
-                if (!changed) {
-                    for (var j = 0; j < next.length; j++) {
-                        if (chatModel.get(j).role !== next[j].role ||
-                            chatModel.get(j).content !== next[j].content) { changed = true; break; }
-                    }
+                if (typeof d.version === "number") {
+                    root.histVersion = d.version;
+                    root.histVersionKey = key;
                 }
-                if (!changed) return;   // identical → no repaint, no flash
-                // APPEND-ONLY when the store is an unchanged PREFIX of what we show
-                // plus new rows at the end (the common poll case: a turn completed,
-                // a few rows added). A full clear()+refill of a ~1500-row model
-                // resets the viewport every poll — that's the "repeated chunks /
-                // can't scroll up" bug: scroll up, next poll rebuilds + snaps you
-                // back. So only clear() when the prefix genuinely diverged (session
-                // switch / an edit rewrote history); otherwise just append the tail,
-                // which leaves scroll position untouched.
-                var prefixMatches = (next.length > chatModel.count);
-                if (prefixMatches) {
-                    for (var p = 0; p < chatModel.count; p++) {
-                        if (chatModel.get(p).role !== next[p].role ||
-                            chatModel.get(p).content !== next[p].content) { prefixMatches = false; break; }
-                    }
-                }
-                if (prefixMatches) {
-                    for (var a = chatModel.count; a < next.length; a++) chatModel.append(next[a]);
-                } else {
-                    chatModel.clear();
-                    for (var k = 0; k < next.length; k++) chatModel.append(next[k]);
-                }
+                if (!root.reconcileHistory(next)) return;   // identical → no repaint, no flash
                 // Pin to newest ONLY if the user is already parked at the bottom
                 // (stickToBottom). If they scrolled up to read history, leave their
                 // viewport alone — a background poll must not drag them to the end.
@@ -790,6 +902,7 @@ ShellRoot {
         // transcript a growth from 0, which the guard allows.
         chatModel.clear();
         root.agentTermCmd = "";
+        root.resetHistVersion();   // the cached version belongs to the old chat
         // A deliberate switch should land on the newest message.
         if (typeof list !== "undefined") list.stickToBottom = true;
         root.loadHistory(key);
@@ -807,6 +920,7 @@ ShellRoot {
             : root.currentAgent + ":flyout-" + Date.now();
         chatModel.clear();
         root.agentTermCmd = "";
+        root.resetHistVersion();
         root.sessionsOpen = false;
         root.rememberSession(root.currentAgent, root.currentSession);
     }
@@ -835,6 +949,28 @@ ShellRoot {
         root.pumpQueue();
     }
 
+    // The prompt for the turn being set up, held between the preflight probe and
+    // the POST that carries it.
+    property string outgoing: ""
+
+    // A send is two curl runs, and the retry budget sits on the FIRST one only.
+    //
+    // `--retry` does not mean "retry before delivery". It retries curl's
+    // "transient" errors, and per `man curl` those include HTTP 408, 429, 500,
+    // 502, 503 and 504 — all of which the bridge can only answer with AFTER it
+    // has accepted the POST. So a bridge that 503s mid-turn made curl re-send
+    // the same prompt up to 5 more times, and the agent — which has shell and
+    // filesystem tools — ran the turn again each time. Measured against a server
+    // that accepts the POST and replies 503: 6 deliveries. Dropping
+    // --retry-all-errors (6a606f1 -> 81c8f26) did not change that number.
+    //
+    // So: spend the retry budget on a cheap idempotent `GET /v1/models`, which
+    // can be re-sent as often as curl likes because it carries no prompt and
+    // starts no turn. Once that answers, the bridge is up, and the POST goes out
+    // with no retry flags at all — delivered at most once, by construction.
+    // Keeps the "ride out a bridge restart instead of showing a dead screen"
+    // behaviour 6a606f1 was added for, at the cost of one extra round-trip.
+    // See test/send-at-most-once.test.js, which pins both halves down.
     function pumpQueue() {
         if (root.busy || root.pending.length === 0) return;
         var t = root.pending.shift();
@@ -844,22 +980,54 @@ ShellRoot {
         root.curIdx = chatModel.count - 1;
         root.streamBuf = "";
         root.activity = "";
+        root.outgoing = t;
 
+        // ~5 tries over ~10 s covers a bridge restart. --max-time caps the whole
+        // probe so a hung bridge can't wedge the queue instead of erroring.
+        preflightProc.command = ["curl", "-s", "-o", "/dev/null", "-f",
+            "--retry", "5", "--retry-connrefused", "--retry-delay", "2",
+            "--max-time", "30",
+            root.base + "/v1/models"];
+        preflightProc.running = true;
+    }
+
+    // Phase 1: idempotent probe. Nothing here carries the prompt, so every retry
+    // it makes is free of side effects.
+    Process {
+        id: preflightProc
+        onExited: function(exitCode, exitStatus) {
+            if (exitCode === 0) {
+                root.startChatPost();
+                return;
+            }
+            // Never delivered, so the turn definitively did not run. Fail the
+            // bubble and move the queue along rather than POSTing into the dark.
+            root.outgoing = "";
+            root.busy = false;
+            root.activity = "";
+            if (root.curIdx >= 0)
+                chatModel.set(root.curIdx, { "role": "assistant",
+                    "content": root.preflightFailureText(exitCode) });
+            root.pumpQueue();
+        }
+    }
+
+    // Phase 2: the real turn. curl -N = unbuffered so SSE deltas render live;
+    // payload passed as a single argv (no shell, no quoting issues).
+    function startChatPost() {
         var payload = JSON.stringify({
             "model": root.currentAgent,     // OpenAI-standard field, so generic clients work too
             "agent": root.currentAgent,     // which bot answers; the bridge owns the how
             "session": root.currentSession,
-            "messages": [{ "role": "user", "content": t }],
+            "messages": [{ "role": "user", "content": root.outgoing }],
             "stream": true
         });
-        // curl -N = unbuffered; payload passed as a single argv (no shell, no quoting issues).
-        // --retry-connrefused + --retry: if the bridge is momentarily down (e.g. a
-        // restart to apply a fix, or a blip), wait it out silently instead of
-        // showing a dead "Can't reach the bridge" screen. ~5 tries over ~10s covers
-        // a bridge restart; --retry-all-errors so transient 5xx/refusals also retry.
-        chatProc.command = ["curl", "-N", "-s", "-X", "POST",
-            "--retry", "5", "--retry-connrefused", "--retry-delay", "2",
-            "--retry-all-errors",
+        root.outgoing = "";
+        // Deliberately NO --retry* flags on this request: it carries the prompt,
+        // and any retry of it runs the turn a second time. -f/--fail so an HTTP
+        // error status surfaces as a failure (exit 22) instead of being rendered
+        // as a bare "(no reply)", which just invites the user to re-send by hand.
+        chatProc.command = ["curl", "-N", "-s", "-f", "-X", "POST",
             root.base + "/v1/chat/completions",
             "-H", "Content-Type: application/json",
             "-d", payload];
