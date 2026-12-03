@@ -33,6 +33,7 @@ check:
 	@command -v node >/dev/null 2>&1 && node --check bin/openclaw-ai-bridge.js && echo "bridge: OK" || echo "bridge: node not found, skipped"
 	@command -v bash >/dev/null 2>&1 && bash -n install.sh && bash -n uninstall.sh && bash -n bin/openclaw-cli-chat.sh && echo "scripts: OK" || echo "scripts: bash not found, skipped"
 	@./test/test-xdg-session-paths.sh
+	@./test/test-install-drift-guard.sh
 	@command -v node >/dev/null 2>&1 && node --test test/ || echo "tests: node not found, skipped"
 # shell.qml has no static check: qmllint can't resolve the Quickshell imports and
 # exits non-zero on a perfectly good file, and `qs` has no parse-only mode. The
