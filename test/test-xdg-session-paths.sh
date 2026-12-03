@@ -215,6 +215,117 @@ fi
 rm -rf "$W"
 echo
 
+# --- a panel left in another config root is found and cleared ----------------
+# JAN-178. `qs -c openclaw-sidebar` resolves the panel under the LAUNCHING
+# process's $XDG_CONFIG_HOME, falling back to $HOME/.config. So a panel left in
+# a root this session does not read still loads — for a cron job, a
+# `systemd --user` unit, a fresh TTY, a recovery session. One sat at
+# $HOME/.config/quickshell/openclaw-sidebar for three weeks: the live panel was
+# correct, so everything looking only at the resolved root stayed green, and
+# re-running the installer did not clear it, because the migration declines
+# (rightly) when the destination already has a panel in it.
+#
+# These assert the installer's end state, not its output, because the output
+# said the right thing throughout the three weeks.
+echo "a panel orphaned in another config root:"
+W="$(mktemp -d "${TMPDIR:-/tmp}/xdgs-orphan.XXXXXX")"
+H="$W/home"
+
+# A PATH with every command the installer needs except qs, systemctl and
+# hyprctl. Without those three it skips the panel kill/launch, the service
+# enable and the compositor reload — so a full, non-reference install runs
+# entirely inside $H and cannot reach the real session. It has to be a real
+# install: a reference build skips the migration and orphan passes by design,
+# and those passes are the subject of this test.
+STUB="$W/path"
+mkdir -p "$STUB"
+for dir in $(printf '%s\n' "$PATH" | tr ':' ' '); do
+    [ -d "$dir" ] || continue
+    ln -s "$dir"/* "$STUB/" 2>/dev/null || true
+done
+rm -f "$STUB/qs" "$STUB/systemctl" "$STUB/hyprctl"
+
+install_for_session() { # install_for_session <args...>
+    env PATH="$STUB" \
+        XDG_SESSION_PATHS_HOME="$H" \
+        XDG_SESSION_PATHS_XDG_CONFIG_HOME="$H/.config-ii" \
+        XDG_SESSION_PATHS_XDG_DATA_HOME="$H/.local/share" \
+        XDG_SESSION_PATHS_SYSTEMD_USER_DIR="$H/units" \
+        XDG_SESSION_PATHS_BIN_DIR="$H/.local/bin" \
+        bash "$SELF/install.sh" "$@"
+}
+
+if install_for_session >"$W/install.log" 2>&1; then
+    # The situation as found on 3 Dec 2026: a correct install in the session's
+    # root, so migration has nothing to rescue and declines — plus a panel at
+    # the unresolved default, and one at a third root no single hardcoded path
+    # could name. The orphans carry user data (shortcuts.json) on purpose.
+    default="$H/.config/quickshell/openclaw-sidebar"
+    third="$H/.config-kde/quickshell/openclaw-sidebar"
+    mkdir -p "$default" "$third"
+    echo stale > "$default/shell.qml"
+    echo mine  > "$default/shortcuts.json"
+    echo stale > "$third/shell.qml"
+
+    # Reported before it is cleared, in both roots — this is what stayed quiet.
+    report="$(install_for_session --check 2>&1 || true)"
+    for root in "$default" "$third"; do
+        case "$report" in
+            *"$root"*) ok "--check reports $(basename "$(dirname "$(dirname "$root")")")/..." ;;
+            *) bad "--check reports $root" "not named in the report" ;;
+        esac
+    done
+
+    # The negative control, and the actual JAN-178 miss: a check that knows one
+    # alternative root cannot see a panel in any other one. If this said
+    # "visible" the enumeration would be pointless.
+    check_eq "a single \$HOME/.config rule could not have seen the third root" \
+        "invisible" \
+        "$(case "$third" in "$H/.config/"*) echo visible ;; *) echo invisible ;; esac)"
+
+    if install_for_session >"$W/clear.log" 2>&1; then
+        for root in "$default" "$third"; do
+            check_eq "the panel at ${root#"$H/"} is cleared" "gone" \
+                "$([ -e "$root" ] && echo present || echo gone)"
+        done
+        # Clearing must not become a way to lose the panel that works, nor the
+        # user's own data in the copy it takes.
+        check_eq "the panel in the session's own root survives" "installed" \
+            "$([ -s "$H/.config-ii/quickshell/openclaw-sidebar/shell.qml" ] \
+                && echo installed || echo MISSING)"
+        check_eq "the orphan's shortcuts.json is kept in the copy" "mine" \
+            "$(find "$H/.local/share/openclaw-flyout/orphans" -name shortcuts.json \
+                -exec cat {} + 2>/dev/null)"
+        # Copies of something the user is meant to look at, so not hidden.
+        check_eq "the copies are not hidden directories" "" \
+            "$(find "$H/.local/share/openclaw-flyout/orphans" -mindepth 1 -maxdepth 1 \
+                -name '.*' -printf '%f\n' 2>/dev/null)"
+        # And the copy must not be somewhere a stray `qs -c` would read it,
+        # which rules out every quickshell config root.
+        copies_in_config="$(find "$H"/.config* -name 'shell.qml*' \
+            -not -path "$H/.config-ii/*" 2>/dev/null | wc -l)"
+        check_eq "no copy is left behind in a config root" "0" "$copies_in_config"
+    else
+        bad "the installer clears the orphans" "$(tail -n 5 "$W/clear.log")"
+    fi
+
+    # A symlink is not an orphan: it resolves somewhere, and where that is the
+    # live install, a stray launch gets the right panel. Removing it would be a
+    # regression — it is the one arrangement that makes a default launch work.
+    # Its own precondition, not the previous block's, so a failure above cannot
+    # turn into a second failure here.
+    rm -rf "$default"
+    ln -s "$H/.config-ii/quickshell/openclaw-sidebar" "$default"
+    install_for_session >"$W/symlink.log" 2>&1 || true
+    check_eq "a symlink to the live panel is left alone" "symlink" \
+        "$([ -L "$default" ] && echo symlink || echo removed)"
+else
+    bad "an install can be run for a throwaway session" \
+        "$(tail -n 5 "$W/install.log" 2>/dev/null)"
+fi
+rm -rf "$W"
+echo
+
 # --- the vendored copies have not drifted ------------------------------------
 # This file is duplicated into every repo that installs for a session, because
 # they are separate repos with nothing shared between them. A comment asking

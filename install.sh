@@ -63,6 +63,36 @@ if [[ "$WHERE" == 1 ]]; then
   exit 0
 fi
 
+# --- what counts as an orphan ------------------------------------------------
+# `qs -c openclaw-sidebar` resolves the panel under the *launching process's*
+# $XDG_CONFIG_HOME, falling back to $HOME/.config. So a panel left behind in a
+# config root this session does not read is not merely orphaned data — it is
+# the panel that loads for anything started without this session's variable: a
+# cron job, a `systemd --user` unit, a fresh TTY, a recovery session.
+#
+# On 14 Nov 2026 a run of an older checkout — its install.sh still wrote a
+# hardcoded $HOME/.config — parked a September-era shell.qml at
+# $HOME/.config/quickshell/openclaw-sidebar. It sat there three weeks. Nothing
+# was wrong with the panel the session loads, so everything that looked only at
+# $QS_DIR stayed green, and the migration below declines (correctly) when the
+# destination is already populated. Both halves of that miss came from naming
+# one alternative root instead of enumerating them, so this enumerates, and
+# every site that asks "is there a stale panel anywhere" asks it here.
+#
+# A symlink is not an orphan: it resolves somewhere, and where that somewhere
+# is this install, a stray launch gets the right panel.
+openclaw_orphan_dirs() {
+  local root candidate
+  for root in "$XDGS_HOME"/.config*; do
+    [[ -d "$root" ]] || continue
+    for candidate in "$root/quickshell/openclaw-sidebar" "$root/openclaw-flyout"; do
+      [[ "$candidate" == "$QS_DIR" || "$candidate" == "$CFG_DIR" ]] && continue
+      [[ -d "$candidate" && ! -L "$candidate" ]] || continue
+      printf '%s\n' "$candidate"
+    done
+  done
+}
+
 detect_de() {
   local d="${XDG_CURRENT_DESKTOP:-}:${DESKTOP_SESSION:-}"
   if [[ "$d" == *[Hh]yprland* ]] || pgrep -x Hyprland >/dev/null 2>&1; then echo hyprland
@@ -154,14 +184,13 @@ if [[ "$CHECK" == 1 ]]; then
     STALE+=("$QS_DIR is a symlink to $(readlink -f -- "$QS_DIR") — a stopgap, not an install; re-run ./install.sh")
   fi
 
-  # Config left behind in a root the session does not read is orphaned, and
-  # the user's own data may be sitting in it.
-  for orphan in "$XDGS_HOME/.config/quickshell/openclaw-sidebar" "$XDGS_HOME/.config/openclaw-flyout"; do
-    [[ "$orphan" == "$QS_DIR" || "$orphan" == "$CFG_DIR" ]] && continue
-    if [[ -e "$orphan" && ! -L "$orphan" ]]; then
-      STALE+=("$orphan is in a root your session does not read (it reads $XDGS_CONFIG_HOME) — re-run ./install.sh to move it")
-    fi
-  done
+  # Config left behind in a root the session does not read is orphaned, the
+  # user's own data may be sitting in it, and in the panel's case it is still
+  # loadable by any launch that does not carry this session's XDG_CONFIG_HOME.
+  # See openclaw_orphan_dirs for which roots that means and why.
+  while IFS= read -r orphan; do
+    STALE+=("$orphan is in a root your session does not read (it reads $XDGS_CONFIG_HOME), but one that a launch without XDG_CONFIG_HOME set would read first — re-run ./install.sh to clear it")
+  done < <(openclaw_orphan_dirs)
 
   # The bridge service: systemd must be able to enumerate the unit, which is
   # a different directory from the config root. See tools/xdg-session-paths.sh.
@@ -246,11 +275,14 @@ fi
 # went with it. Move them rather than orphan them — and replace the symlink
 # stopgap that was carrying this in the meantime.
 if [[ -z "$REFERENCE" ]]; then
-  OLD_ROOT="$XDGS_HOME/.config"
-  if [[ "$OLD_ROOT" != "$XDGS_CONFIG_HOME" ]]; then
-    xdg_session_paths_migrate "$OLD_ROOT/quickshell/openclaw-sidebar" "$QS_DIR"  "panel and shortcuts"
-    xdg_session_paths_migrate "$OLD_ROOT/openclaw-flyout"             "$CFG_DIR" "bridge config"
-  fi
+  # Every root, not just $XDGS_HOME/.config: that one is where the versions
+  # this paragraph describes wrote, but it is not the only root a checkout or
+  # a second session profile can have left config in.
+  for old_root in "$XDGS_HOME"/.config*; do
+    [[ -d "$old_root" && "$old_root" != "$XDGS_CONFIG_HOME" ]] || continue
+    xdg_session_paths_migrate "$old_root/quickshell/openclaw-sidebar" "$QS_DIR"  "panel and shortcuts"
+    xdg_session_paths_migrate "$old_root/openclaw-flyout"             "$CFG_DIR" "bridge config"
+  done
 
   # Autostart wiring left in another config root is worse than useless once
   # the panel has moved: logging into that session would exec a start script
@@ -307,6 +339,48 @@ if [[ ${#DRIFTED[@]} -gt 0 && -z "${OPENCLAW_FLYOUT_FORCE:-}" ]]; then
   warn "Reconcile them first (diff against the saved .local-$STAMP copy), then"
   warn "re-run. To install anyway: OPENCLAW_FLYOUT_FORCE=1 ./install.sh"
   die "Refusing to overwrite newer local files."
+fi
+
+# The same guard, one directory wider. A stale panel in another config root is
+# not inert data: it is what `qs -c openclaw-sidebar` loads for any launch that
+# does not carry this session's XDG_CONFIG_HOME (openclaw_orphan_dirs says
+# why). The migration above rescues one into this session when there is nothing
+# here yet; what it declines to move — because this session already has a panel
+# — is cleared here, rather than left parked at the path a default launch reads
+# first. Clearing it is the stance this script already takes where it retracts
+# the autostart wiring in other roots: the flyout is installed for ONE session,
+# the one running now. Log into another session and re-run ./install.sh to have
+# it there as well.
+#
+# A copy is kept, as everywhere else in this guard, but unlike check_drift this
+# never refuses the install. The "newer than the repo" test does not carry the
+# meaning here that it carries for the live file. An orphan's mtime is when
+# some old checkout last *copied* it there, not when anyone edited it: the file
+# this was written for (JAN-178) was stamped 14 Nov and its contents were
+# September's — 50 of master's declarations missing, two pre-refactor
+# leftovers. Refusing on that would have hard-blocked every install until
+# someone reconciled a file strictly behind the repo. The copy is what makes
+# this safe; a stop would only make it stuck.
+#
+# The copy is dated and lands under $XDGS_DATA_HOME — deliberately not beside
+# the original, which sits inside a quickshell config root where a stray
+# `qs -c openclaw-sidebar` could find the copy too.
+if [[ -z "$REFERENCE" ]]; then
+  while IFS= read -r orphan; do
+    # The root it came from, flattened into the name — two roots can orphan
+    # the same leaf. The leading dot goes: these copies exist to be noticed,
+    # and a directory of hidden ones is not.
+    orphan_bak="${orphan#"$XDGS_HOME/"}"
+    orphan_bak="${orphan_bak#.}"
+    orphan_bak="$XDGS_DATA_HOME/openclaw-flyout/orphans/${orphan_bak//\//-}-$STAMP"
+    mkdir -p -- "$(dirname -- "$orphan_bak")"
+    cp -a -- "$orphan" "$orphan_bak"
+    rm -rf -- "$orphan"
+    warn "cleared $orphan"
+    warn "    It is in a root your session does not read, but one that a launch"
+    warn "    without XDG_CONFIG_HOME set would read first. Copy saved:"
+    warn "    $orphan_bak"
+  done < <(openclaw_orphan_dirs)
 fi
 
 # --- deploy ------------------------------------------------------------------
