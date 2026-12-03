@@ -34,17 +34,27 @@ verify:
 # resolution tests, then the bridge unit tests, then actually instantiating the
 # panel. Each step is skipped (not failed) when its tool is absent, so this
 # stays runnable on a machine without quickshell.
+#
+# Note the `if command -v` shape rather than `cmd && step || echo skipped`:
+# that older form routes a REAL failure into the skip message and exits 0, so a
+# broken bridge or a failing suite reads as "tool not found, skipped" and CI
+# goes green on nothing. A missing tool is a skip; a present tool that says no
+# is a failure.
 check:
-	@command -v node >/dev/null 2>&1 && node --check bin/openclaw-ai-bridge.js && echo "bridge: OK" || echo "bridge: node not found, skipped"
-	@command -v bash >/dev/null 2>&1 && bash -n install.sh && bash -n uninstall.sh && bash -n bin/openclaw-cli-chat.sh && echo "scripts: OK" || echo "scripts: bash not found, skipped"
+	@if command -v node >/dev/null 2>&1; then node --check bin/openclaw-ai-bridge.js && echo "bridge: OK"; else echo "bridge: node not found, skipped"; fi
+	@if command -v bash >/dev/null 2>&1; then bash -n install.sh && bash -n uninstall.sh && bash -n bin/openclaw-cli-chat.sh && echo "scripts: OK"; else echo "scripts: bash not found, skipped"; fi
 	@./test/test-xdg-session-paths.sh
 	@$(MAKE) --no-print-directory test
 	@$(MAKE) --no-print-directory qml
 
 # The pure functions of the bridge. No fixtures, no server, no network: requiring
 # the bridge is side-effect-free (see the require.main guard at its foot).
+#
+# The files are listed by glob, not as `node --test test/`: a bare directory
+# argument is only expanded by newer Node (it works on v26, and on the v22 that
+# CI installs it is loaded as a module and throws MODULE_NOT_FOUND).
 test:
-	@command -v node >/dev/null 2>&1 && node --test test/ || echo "tests: node not found, skipped"
+	@if command -v node >/dev/null 2>&1; then node --test test/*.test.js; else echo "tests: node not found, skipped"; fi
 
 # Supersedes the old "shell.qml has no static check" note: qmllint indeed cannot
 # resolve the Quickshell imports, but actually INSTANTIATING every component
