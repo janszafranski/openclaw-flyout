@@ -26,12 +26,23 @@ done
 xdg_session_systemctl_user disable --now openclaw-ai-bridge.service || true
 
 log "Removing files"
+# This list has to stay in step with install.sh's payload manifest. A payload
+# missing from it is left behind on uninstall — flyout-dictate was missing from
+# both for three months (JAN-181).
 rm -f "$XDGS_BIN_DIR/openclaw-ai-bridge.js" \
       "$XDGS_BIN_DIR/openclaw-cli-chat.sh" \
       "$XDGS_BIN_DIR/openclaw-dashboard.sh" \
       "$XDGS_BIN_DIR/start-openclaw-sidebar.sh" \
       "$XDGS_BIN_DIR/start-openclaw-tray.sh" \
+      "$XDGS_BIN_DIR/flyout-dictate" \
       "$XDGS_SYSTEMD_USER_DIR/openclaw-ai-bridge.service"
+# Drop-ins are never written by install.sh, so they are local configuration and
+# are left alone deliberately — this machine has had a retries.conf since
+# 30 Aug 2026 that exists nowhere in the repo. Say so rather than silently
+# leaving a .d directory that keeps overriding a unit that is gone.
+if [[ -d "$XDGS_SYSTEMD_USER_DIR/openclaw-ai-bridge.service.d" ]]; then
+  log "Left your own drop-ins in $XDGS_SYSTEMD_USER_DIR/openclaw-ai-bridge.service.d"
+fi
 # Leave shortcuts.json and title-flags.json in place (user data); remove the
 # deployed panel, icons and tray.
 rm -rf "$XDGS_CONFIG_HOME/quickshell/openclaw-sidebar" \

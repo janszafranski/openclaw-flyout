@@ -8,10 +8,14 @@
 #                           AND whether it is where your session will find it
 #   ./install.sh --where    print the destinations and where each came from
 #
-# Layout consumed (this repo):
+# Layout consumed (this repo) — the authoritative list is the payload manifest
+# further down; this is the shape of it:
 #   bin/openclaw-ai-bridge.js  bin/openclaw-cli-chat.sh  bin/openclaw-dashboard.sh
+#   bin/start-openclaw-sidebar.sh  bin/flyout-dictate
 #   quickshell/openclaw-sidebar/   (shell.qml + icons/ + shortcuts.json.example)
-#   systemd/openclaw-ai-bridge.service
+#   tray/   (openclaw-flyout-tray + icons/)
+#   config/title-flags.json.example
+#   systemd/openclaw-ai-bridge.service   (rendered — see the manifest)
 #
 # Destinations are resolved from the SESSION's environment, not this shell's —
 # see tools/xdg-session-paths.sh for why that distinction is load-bearing.
@@ -301,9 +305,138 @@ if [[ -z "$REFERENCE" ]]; then
   done
 fi
 
+# --- what this installer overwrites ------------------------------------------
+# The panel is a Quickshell layer-shell surface → needs a WAYLAND session
+# (Hyprland or KDE-Wayland; it won't map on X11). Detected up here because it
+# decides whether the XDG autostart entry is one of the payloads below.
+DE="$(detect_de)"
+[[ -z "$REFERENCE" ]] && log "Desktop environment: $DE"
+[[ "${XDG_SESSION_TYPE:-}" == x11 ]] && warn "X11 session — the panel needs Wayland; it may not appear."
+
+# Every payload is declared here, once. The drift guard walks this list and the
+# deploy below installs from it, in that order, so a payload added to the list
+# is guarded the day it is added and there is no way to write one past the
+# guard.
+#
+# It used to be a hand-kept list of two files inside the guard itself, which is
+# how JAN-181 happened: the bridge service unit is *rendered* per install, so it
+# was in no list, and the redirect that wrote it truncated the target. An
+# install silently reverted a request timeout that had been raised live and
+# never committed — no copy kept, nothing printed. JAN-178 was this same guard
+# not looking in every directory; that was it not looking at every file.
+PAYLOAD_MODE=()   # file mode for install(1), or "tree" for a recursive copy
+PAYLOAD_SRC=()
+PAYLOAD_DST=()
+payload() { # payload <mode|tree> <source> <destination>
+  PAYLOAD_MODE+=("$1"); PAYLOAD_SRC+=("$2"); PAYLOAD_DST+=("$3")
+}
+
+# A rendered payload has no file in the repo to compare a live one against, so
+# it is rendered into a temp dir first and then declared like any other file.
+RENDER="$(mktemp -d "${TMPDIR:-/tmp}/openclaw-flyout-render.XXXXXX")"
+trap 'rm -rf "$RENDER"' EXIT
+
+# The guard's stop condition is "the live file is NEWER than the source it came
+# from", so a rendered payload has to carry the mtime of the repo file that
+# drives its content. Without this every render looks brand new, the comparison
+# can never be true, and a hand-edit underneath it is backed up but not stopped.
+rendered_from() { # rendered_from <repo file the content came from> <rendered file>
+  touch -r "$1" "$2"
+}
+
+payload 755 "$SELF/bin/openclaw-ai-bridge.js" "$BIN_DIR/openclaw-ai-bridge.js"
+# flyout-dictate backs shell.qml's mic button, which calls it by bare name and
+# so needs it on PATH. It arrived in three commits that never touched this
+# script's hand-kept list, so it has never been installed at all — and --check,
+# which compares a reference install rather than the repo, could not see a
+# payload the installer does not know about. The same defect as the unit, one
+# step earlier.
+for f in openclaw-cli-chat.sh openclaw-dashboard.sh start-openclaw-sidebar.sh flyout-dictate; do
+  [[ -f "$SELF/bin/$f" ]] && payload 755 "$SELF/bin/$f" "$BIN_DIR/$f"
+done
+payload tree "$SELF/quickshell/openclaw-sidebar" "$QS_DIR"
+
+# --- tray applet (optional "AI" taskbar icon that opens/closes the flyout) ----
+# Deployed as a self-contained dir so its icons resolve relative to the script.
+if [[ -f "$SELF/tray/openclaw-flyout-tray" ]]; then
+  payload tree "$SELF/tray" "$TRAY_DIR"
+  # Guard launcher: dedup so a repeat autostart fire won't spawn a second tray.
+  cat > "$RENDER/start-openclaw-tray.sh" <<EOF
+#!/usr/bin/env bash
+# Launch guard for the OpenClaw flyout tray. No-op if already running. Matches
+# on the interpreter+script in /proc (never pkill/pgrep -f — self-matches).
+for p in /proc/[0-9]*/cmdline; do
+  if tr '\0' ' ' < "\$p" 2>/dev/null | grep -q 'openclaw-flyout-tray'; then exit 0; fi
+done
+export WAYLAND_DISPLAY="\${WAYLAND_DISPLAY:-wayland-1}"
+setsid "$TRAY_DIR/openclaw-flyout-tray" >/tmp/openclaw-tray.log 2>&1 &
+EOF
+  rendered_from "${BASH_SOURCE[0]}" "$RENDER/start-openclaw-tray.sh"
+  payload 755 "$RENDER/start-openclaw-tray.sh" "$BIN_DIR/start-openclaw-tray.sh"
+fi
+
+# --- private bridge config ----------------------------------------------------
+# title-flags.json holds personal match tokens, so it lives here and never in the
+# repo. The documented example is a payload; the real file is seeded after the
+# deploy, only if the user has none yet.
+if [[ -f "$SELF/config/title-flags.json.example" ]]; then
+  payload 644 "$SELF/config/title-flags.json.example" "$CFG_DIR/title-flags.json.example"
+fi
+
+# --- bridge service ----------------------------------------------------------
+# UNIT_DIR is the user manager's own unit path, which is NOT
+# $XDGS_CONFIG_HOME/systemd/user: the manager starts at login, before the
+# session sets XDG_CONFIG_HOME, so its search path never moves with it. A unit
+# written under the session's config root is never enumerated.
+#
+# The unit also has to carry the config directory, for the same reason one step
+# further on. The bridge resolves its own config dir from $XDG_CONFIG_HOME, and
+# a service started at login does not have that variable at all: the manager
+# starts before the compositor imports it. Measured here on 4 Nov 2026 — every
+# login-started user service had HOME but no XDG_CONFIG_HOME, so the bridge fell
+# back to $XDGS_HOME/.config/openclaw-flyout while the installer wrote
+# $CFG_DIR, and the drawer title flags silently did nothing on every boot. The
+# one startup line that ever named the right root came from a manual restart out
+# of a session shell, which is why this read as "installed to the wrong place".
+# Pinning the resolved directory makes the service read exactly where the
+# install wrote, whatever the manager's environment happens to hold.
+#
+# awk -v, not sed: $CFG_DIR is a path, and it must not be read as a replacement
+# pattern. Inserted after the [Service] header rather than after a particular
+# Environment= line, so adding one to the template cannot move the pin out of
+# its section.
+awk -v pin="Environment=OPENCLAW_FLYOUT_CONFIG_DIR=$CFG_DIR" '
+  { print }
+  /^\[Service\]$/ && !pinned { print pin; pinned = 1 }
+' "$SELF/systemd/openclaw-ai-bridge.service" > "$RENDER/openclaw-ai-bridge.service"
+# A template whose [Service] header moved would render a unit with no pin and no
+# error, which is the silent failure JAN-60 was about. Verified on the render,
+# before anything is written, so a broken template cannot leave the live unit
+# half-installed either.
+grep -qxF "Environment=OPENCLAW_FLYOUT_CONFIG_DIR=$CFG_DIR" \
+  "$RENDER/openclaw-ai-bridge.service" \
+  || die "could not pin OPENCLAW_FLYOUT_CONFIG_DIR into the unit — systemd/openclaw-ai-bridge.service has no [Service] section?"
+rendered_from "$SELF/systemd/openclaw-ai-bridge.service" "$RENDER/openclaw-ai-bridge.service"
+payload 644 "$RENDER/openclaw-ai-bridge.service" "$UNIT_DIR/openclaw-ai-bridge.service"
+
+# KDE / other: XDG autostart brings the panel up at login. Hyprland gets Lua
+# wiring instead, further down.
+if [[ "$DE" != hyprland ]]; then
+  cat > "$RENDER/openclaw-sidebar.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=OpenClaw flyout
+Exec=qs -c openclaw-sidebar
+X-GNOME-Autostart-enabled=true
+NoDisplay=true
+EOF
+  rendered_from "${BASH_SOURCE[0]}" "$RENDER/openclaw-sidebar.desktop"
+  payload 644 "$RENDER/openclaw-sidebar.desktop" "$AUTOSTART_DIR/openclaw-sidebar.desktop"
+fi
+
 # --- drift guard -------------------------------------------------------------
-# The bridge and shell.qml are deployed by plain overwrite (`install`, `cp -r`),
-# and they are also the two files anyone debugging this thing edits in place.
+# Every payload above is deployed by plain overwrite (`install`, `cp -r`), and
+# some of them are also the files anyone debugging this thing edits in place.
 # That combination lost real work once: on 30 Sep 2026 an install silently
 # overwrote five weeks of live-only bridge fixes — elicitation handling and the
 # claim-collision retry budget — that had never been committed. They were only
@@ -328,8 +461,25 @@ check_drift() { # check_drift <repo source> <live target>
   return 0
 }
 
-check_drift "$SELF/bin/openclaw-ai-bridge.js" "$BIN_DIR/openclaw-ai-bridge.js"
-check_drift "$SELF/quickshell/openclaw-sidebar/shell.qml" "$QS_DIR/shell.qml"
+# A tree payload is a recursive copy, so it is guarded file by file. Walking the
+# source means live files the app wrote for itself (chat history, the user's own
+# shortcuts.json) are not ours to compare and are left alone.
+check_drift_tree() { # check_drift_tree <repo source dir> <live target dir>
+  local src="$1" dst="$2" file relative
+  [[ -d "$src" ]] || return 0
+  while IFS= read -r -d '' file; do
+    relative="${file#"$src/"}"
+    check_drift "$file" "$dst/$relative"
+  done < <(find "$src" -type f -print0)
+}
+
+for i in "${!PAYLOAD_DST[@]}"; do
+  if [[ "${PAYLOAD_MODE[$i]}" == tree ]]; then
+    check_drift_tree "${PAYLOAD_SRC[$i]}" "${PAYLOAD_DST[$i]}"
+  else
+    check_drift "${PAYLOAD_SRC[$i]}" "${PAYLOAD_DST[$i]}"
+  fi
+done
 
 if [[ ${#DRIFTED[@]} -gt 0 && -z "${OPENCLAW_FLYOUT_FORCE:-}" ]]; then
   warn "These installed files are NEWER than this checkout and differ from it:"
@@ -384,81 +534,32 @@ if [[ -z "$REFERENCE" ]]; then
 fi
 
 # --- deploy ------------------------------------------------------------------
-log "Deploying bridge, panel and helper scripts"
-install -Dm755 "$SELF/bin/openclaw-ai-bridge.js" "$BIN_DIR/openclaw-ai-bridge.js"
-for f in openclaw-cli-chat.sh openclaw-dashboard.sh start-openclaw-sidebar.sh; do
-  [[ -f "$SELF/bin/$f" ]] && install -Dm755 "$SELF/bin/$f" "$BIN_DIR/$f"
+# Nothing is written before this point, and everything written is a manifest
+# entry the guard above has already seen.
+log "Deploying the bridge, panel, tray, service and helper scripts"
+for i in "${!PAYLOAD_DST[@]}"; do
+  printf '  %s\n' "${PAYLOAD_DST[$i]}"
+  if [[ "${PAYLOAD_MODE[$i]}" == tree ]]; then
+    mkdir -p "${PAYLOAD_DST[$i]}"
+    cp -r "${PAYLOAD_SRC[$i]}/." "${PAYLOAD_DST[$i]}/"
+  else
+    install -D "-m${PAYLOAD_MODE[$i]}" "${PAYLOAD_SRC[$i]}" "${PAYLOAD_DST[$i]}"
+  fi
 done
-mkdir -p "$QS_DIR"
-cp -r "$SELF/quickshell/openclaw-sidebar/." "$QS_DIR/"
+# cp -r does not promise the source's exec bit, and the tray is launched directly.
+[[ -f "$TRAY_DIR/openclaw-flyout-tray" ]] && chmod +x "$TRAY_DIR/openclaw-flyout-tray"
 
-# --- tray applet (optional "AI" taskbar icon that opens/closes the flyout) ----
-# Deployed as a self-contained dir so its icons resolve relative to the script.
-if [[ -f "$SELF/tray/openclaw-flyout-tray" ]]; then
-  log "Deploying the flyout tray applet"
-  mkdir -p "$TRAY_DIR"
-  cp -r "$SELF/tray/." "$TRAY_DIR/"
-  chmod +x "$TRAY_DIR/openclaw-flyout-tray"
-  # Guard launcher: dedup so a repeat autostart fire won't spawn a second tray.
-  install -Dm755 /dev/stdin "$BIN_DIR/start-openclaw-tray.sh" <<EOF
-#!/usr/bin/env bash
-# Launch guard for the OpenClaw flyout tray. No-op if already running. Matches
-# on the interpreter+script in /proc (never pkill/pgrep -f — self-matches).
-for p in /proc/[0-9]*/cmdline; do
-  if tr '\0' ' ' < "\$p" 2>/dev/null | grep -q 'openclaw-flyout-tray'; then exit 0; fi
-done
-export WAYLAND_DISPLAY="\${WAYLAND_DISPLAY:-wayland-1}"
-setsid "$TRAY_DIR/openclaw-flyout-tray" >/tmp/openclaw-tray.log 2>&1 &
-EOF
-fi
-# seed shortcuts.json from the example only if the user has none yet (never clobber)
+# --- seeded user data: present it once, never clobber a real one -------------
+# seed shortcuts.json from the example only if the user has none yet
 if [[ ! -f "$QS_DIR/shortcuts.json" && -f "$QS_DIR/shortcuts.json.example" ]]; then
   cp "$QS_DIR/shortcuts.json.example" "$QS_DIR/shortcuts.json"
 fi
-
-# --- private bridge config ----------------------------------------------------
-# title-flags.json holds personal match tokens, so it lives here and never in the
-# repo. Seed an empty default + the documented example; never clobber a real one.
-if [[ -f "$SELF/config/title-flags.json.example" ]]; then
-  mkdir -p "$CFG_DIR"
-  cp "$SELF/config/title-flags.json.example" "$CFG_DIR/title-flags.json.example"
-  [[ -f "$CFG_DIR/title-flags.json" ]] \
-    || cp "$SELF/config/title-flags.json.example" "$CFG_DIR/title-flags.json"
+# title-flags.json holds personal match tokens, so it lives in $CFG_DIR and
+# never in the repo. Seed an empty default from the example deployed above.
+if [[ -f "$CFG_DIR/title-flags.json.example" && ! -f "$CFG_DIR/title-flags.json" ]]; then
+  cp "$CFG_DIR/title-flags.json.example" "$CFG_DIR/title-flags.json"
 fi
 
-# --- bridge service ----------------------------------------------------------
-# UNIT_DIR is the user manager's own unit path, which is NOT
-# $XDGS_CONFIG_HOME/systemd/user: the manager starts at login, before the
-# session sets XDG_CONFIG_HOME, so its search path never moves with it. A unit
-# written under the session's config root is never enumerated.
-#
-# The unit also has to carry the config directory, for the same reason one step
-# further on. The bridge resolves its own config dir from $XDG_CONFIG_HOME, and
-# a service started at login does not have that variable at all: the manager
-# starts before the compositor imports it. Measured here on 4 Nov 2026 — every
-# login-started user service had HOME but no XDG_CONFIG_HOME, so the bridge fell
-# back to $XDGS_HOME/.config/openclaw-flyout while the installer wrote
-# $CFG_DIR, and the drawer title flags silently did nothing on every boot. The
-# one startup line that ever named the right root came from a manual restart out
-# of a session shell, which is why this read as "installed to the wrong place".
-# Pinning the resolved directory makes the service read exactly where the
-# install wrote, whatever the manager's environment happens to hold.
-log "Installing the bridge service into $UNIT_DIR"
-mkdir -p "$UNIT_DIR"
-# awk -v, not sed: $CFG_DIR is a path, and it must not be read as a replacement
-# pattern. Inserted after the [Service] header rather than after a particular
-# Environment= line, so adding one to the template cannot move the pin out of
-# its section.
-awk -v pin="Environment=OPENCLAW_FLYOUT_CONFIG_DIR=$CFG_DIR" '
-  { print }
-  /^\[Service\]$/ && !pinned { print pin; pinned = 1 }
-' "$SELF/systemd/openclaw-ai-bridge.service" > "$UNIT_DIR/openclaw-ai-bridge.service"
-chmod 644 "$UNIT_DIR/openclaw-ai-bridge.service"
-# A template whose [Service] header moved would render a unit with no pin and no
-# error, which is the silent failure this whole change is about.
-grep -qxF "Environment=OPENCLAW_FLYOUT_CONFIG_DIR=$CFG_DIR" \
-  "$UNIT_DIR/openclaw-ai-bridge.service" \
-  || die "could not pin OPENCLAW_FLYOUT_CONFIG_DIR into the unit — systemd/openclaw-ai-bridge.service has no [Service] section?"
 if [[ -z "$REFERENCE" ]]; then
   # xdg_session_systemctl_user, not bare systemctl: an installer run from a
   # detached shell has no bus address, and bare systemctl there fails in a way
@@ -469,12 +570,9 @@ if [[ -z "$REFERENCE" ]]; then
 fi
 
 # --- desktop integration -----------------------------------------------------
-# The panel is a Quickshell layer-shell surface → needs a WAYLAND session
-# (Hyprland or KDE-Wayland; it won't map on X11).
-DE="$(detect_de)"
-[[ -z "$REFERENCE" ]] && log "Desktop environment: $DE"
-[[ "${XDG_SESSION_TYPE:-}" == x11 ]] && warn "X11 session — the panel needs Wayland; it may not appear."
-
+# $DE was resolved before the payload manifest, because it decides whether the
+# XDG autostart entry is one of the payloads. Here it decides the login wiring:
+# Hyprland Lua below, or the autostart entry already deployed above.
 MARK_A="-- >>> openclaw-flyout >>>"
 MARK_B="-- <<< openclaw-flyout <<<"
 
@@ -558,16 +656,9 @@ if [[ "$DE" == hyprland ]]; then
     warn "Bind manually:  exec-once = qs -c openclaw-sidebar"
   fi
 else
-  # KDE / other: XDG autostart for the panel + a note for the toggle shortcut
-  install -Dm644 /dev/stdin "$AUTOSTART_DIR/openclaw-sidebar.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=OpenClaw flyout
-Exec=qs -c openclaw-sidebar
-X-GNOME-Autostart-enabled=true
-NoDisplay=true
-EOF
-  log "Added XDG autostart for the panel"
+  # KDE / other: the XDG autostart entry is a payload, deployed above. Only the
+  # toggle shortcut is left, and that one is the user's to add.
+  log "Added XDG autostart for the panel: $AUTOSTART_DIR/openclaw-sidebar.desktop"
   warn "To bind Super+O: System Settings → Shortcuts → Add Command:"
   warn "  qs -c openclaw-sidebar ipc call sidebar toggle"
 fi
