@@ -1,0 +1,99 @@
+{
+  "_readme": [
+    "Agent registry for the OpenClaw flyout — the list behind the bot name at the top of the panel.",
+    "Copy to ~/.config/openclaw-flyout/agents.json. Everything here is OPTIONAL: the bridge ships",
+    "with 32 built-in agents and works with no config file at all —",
+    "  the local agent   OpenClaw",
+    "  agent CLIs        Claude Code, Codex CLI, opencode, Gemini CLI, Aider",
+    "  local runtimes    LM Studio, LM Studio Bionic, Jan, Ollama, llama.cpp, vLLM, GPT4All,",
+    "                    KoboldCpp, Text generation WebUI, LocalAI",
+    "  hosted APIs       Claude, ChatGPT, Gemini, OpenRouter, Groq, Hugging Face, Grok, DeepSeek,",
+    "                    Mistral, Qwen, Z.ai (GLM), Kimi, Cerebras, Together, Fireworks, Perplexity",
+    "Entries below are merged over the built-ins BY id, so you only name the fields you want to",
+    "change. Restart the bridge or just save the file — it is re-read on change.",
+    "",
+    "The picker shows far fewer than 32 rows: what is ready, plus a greyed row for the things you",
+    "evidently use that happen to be down (a local runtime whose port is closed, a CLI that is",
+    "installed but signed out — each with the fix in its own terms). A CLI you have not installed,",
+    "a hosted agent with no key, and an `optional` local runtime you have never chatted with are",
+    "hidden rather than dangling. Set \"optional\": false to pin one visible, true to tuck one away.",
+    "",
+    "API KEYS DO NOT GO IN THIS FILE. Put them in the environment, or in",
+    "~/.config/openclaw-flyout/keys.json (chmod 600) as {\"openai\": \"sk-...\"} — keyed by agent id or",
+    "by env-var name. They never leave the bridge process; /agents publishes no URLs and no keys.",
+    "",
+    "Fields: id, label, accent (#rrggbb), icon (file in the panel's icons/ dir), kind, enabled,",
+    "default, optional, baseUrl, model ('' = ask the server what's loaded), system (a system prompt),",
+    "params (extra body fields, e.g. temperature), headers, apiKeyEnv, hint (shown when offline),",
+    "terminal + terminalCmd/terminalResumeCmd (the ↗ hand-off), usage (show the claudebar plan strip).",
+    "For kind 'cli': bin, args, resumeArgs, stream ('text' | 'codex' | 'opencode'), cwd, env,",
+    "extraArgs, authFile + authHint. '{prompt}' in args means the CLI wants the prompt in argv",
+    "instead of on stdin; '{session}' in resumeArgs is the conversation to continue.",
+    "See DOCUMENTATION.md §13."
+  ],
+
+  "agents": [
+    {
+      "_note": "Pin LM Studio to one model instead of whatever is loaded, and warm it up a bit.",
+      "id": "lmstudio",
+      "model": "qwen2.5-coder-14b-instruct",
+      "params": { "temperature": 0.3 }
+    },
+    {
+      "_note": "Let Claude Code actually change files from the panel, point it at a project, and make it the agent the panel opens on. Read the warning in DOCUMENTATION.md §13 before widening the tools: anything local that can reach the bridge can then drive them.",
+      "id": "claude-code",
+      "allowedTools": "Read,Glob,Grep,Edit,Write,Bash,WebSearch,WebFetch",
+      "permissionMode": "acceptEdits",
+      "cwd": "/home/you/src/your-project",
+      "model": "claude-sonnet-5",
+      "default": true
+    },
+    {
+      "_note": "The same for Codex — a writable sandbox and a project to work in. It ships read-only for exactly the reason above.",
+      "id": "codex",
+      "args": ["exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write", "-"],
+      "resumeArgs": ["exec", "resume", "{session}", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write", "-"],
+      "cwd": "/home/you/src/your-project"
+    },
+    {
+      "_note": "Aider only makes sense inside a repo, and won't answer until it has a model.",
+      "id": "aider",
+      "cwd": "/home/you/src/your-project",
+      "extraArgs": ["--model", "sonnet"]
+    },
+    {
+      "_note": "Bionic and LM Studio share one runtime and one port, so hide the one you don't use.",
+      "id": "bionic",
+      "enabled": false
+    },
+    {
+      "_note": "You do use GPT4All — keep it in the picker even when its server is stopped.",
+      "id": "gpt4all",
+      "optional": false
+    },
+    {
+      "_note": "A brand-new HTTP agent: anything OpenAI-compatible works with no code change.",
+      "id": "lan-box",
+      "label": "Workshop rig",
+      "kind": "openai",
+      "accent": "#a6e3a1",
+      "baseUrl": "http://192.168.1.50:1234/v1",
+      "model": "",
+      "system": "You are terse. Answer in at most five lines.",
+      "hint": "Start LM Studio's server on the workshop machine."
+    },
+    {
+      "_note": "A brand-new CLI agent. Any command that takes a prompt and prints a reply works — 'text' means stdout IS the answer. Use 'codex' or 'opencode' instead if it speaks one of those JSONL event formats.",
+      "id": "my-cli",
+      "label": "House agent",
+      "kind": "cli",
+      "stream": "text",
+      "accent": "#f9e2af",
+      "bin": "/home/you/bin/ask",
+      "args": ["--prompt", "{prompt}"],
+      "cwd": "/home/you",
+      "terminal": true,
+      "terminalCmd": "/home/you/bin/ask --repl"
+    }
+  ]
+}

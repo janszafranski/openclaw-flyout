@@ -40,7 +40,8 @@ Two processes, one clean HTTP contract between them:
 ## 2. The bridge API
 
 ### `POST /v1/chat/completions`  (OpenAI-compatible, streaming)
-Body: standard OpenAI chat payload, plus an optional `"session": "<key>"`.
+Body: standard OpenAI chat payload, plus an optional `"session": "<key>"` and an
+optional `"agent": "<id>"` — which bot answers (default `openclaw`; see §13).
 Response: `text/event-stream` of `chat.completion.chunk` deltas.
 
 Two delta shapes are emitted:
@@ -127,11 +128,16 @@ store this is the difference between a 3.45 MB response and a ~300 KB one.
 `version` is the session's highest transcript `seq`, read in the *same* `sqlite3`
 invocation as the rows, so it can never disagree with the messages beside it.
 
-### `GET /history/version?session=<key>`
+### `GET /history/version?session=<key>[&agent=<id>]`
 Returns `{ session, version }` and nothing else — 49 bytes, one indexed query
 (`MAX(seq)` over the `(session_id, seq)` primary key), no CLI spawn. This is what
 makes the panel's poll conditional; see §4. An unresolvable key is `version: -1`,
 not an error: a chat with no transcript yet is a normal state.
+
+For a store-backed agent (§13) the version is the chat file's **byte length**:
+the store is append-only, so it only ever grows, and one `stat()` answers the
+same question the `MAX(seq)` query does. Same contract, same `-1`, so the
+panel's poll needs no per-agent branch.
 
 ### Caching
 
@@ -159,6 +165,13 @@ poll. `GET /sessions?fresh=1` opts into waiting.
 Every transcript read is `execFile`, never `execFileSync`. The bridge carries
 in-flight SSE streams; a synchronous read blocks the event loop, and therefore the
 stream, for as long as it takes.
+
+### `GET /agents`
+The bot picker's menu — see §13. Returns one row per agent with `label`, `accent`,
+`icon`, `caps` and live `ready`/`reason`, and **nothing else**: no base URLs, no API
+keys, no CLI flags. `/sessions`, `/history` and the chat POST all take an optional
+`agent` id (default `openclaw`; the standard OpenAI `model` field works too), which
+is the only thing the panel had to learn.
 
 ## 3. Session continuity — the "it forgot what we were talking about" fix
 
@@ -438,14 +451,213 @@ the prompt **was** sent once and was not retried.
 Pinned by `test/send-at-most-once.test.js` (argv shape, the 503 delivery count,
 and the bridge-restart case).
 
+## 13. The agent registry — switching the chat bot
+
+The name at the top of the panel is a **picker**. It changes which bot answers.
+The registry ships 32 built-in agents in four families:
+
+| family | who |
+|---|---|
+| the local agent | OpenClaw |
+| **coding-agent CLIs on this machine** | Claude Code, Codex CLI, opencode, Gemini CLI, Aider |
+| **local model runtimes** | LM Studio, LM Studio Bionic, Jan, Ollama, llama.cpp, vLLM, and (as `optional`) GPT4All, KoboldCpp, Text generation WebUI, LocalAI |
+| **hosted APIs** | Claude, ChatGPT, Gemini, OpenRouter, Groq, Hugging Face, Grok, DeepSeek, Mistral, Qwen, Z.ai (GLM), Kimi, Cerebras, Together, Fireworks, Perplexity |
+
+Thirty-two entries would be a terrible menu, so **the picker only ever shows what is
+actually yours** — see *What shows up* below. On a typical machine it is a handful of
+rows.
+
+The panel gained no new knowledge to make that work. It still speaks only
+`/v1/chat/completions`, `/sessions` and `/history` — it just passes an `agent` id,
+and reads a **display-only** description of each bot from a new `GET /agents`
+(label, accent, icon, capabilities, live reachability). Every base URL, API key and
+CLI flag stays in the bridge. That boundary is the whole reason this feature is
+small: *adding a bot is a registry entry, not a panel change.*
+
+### Chrome that follows the agent
+
+Switching bots re-tints the panel, so "which bot am I in" never needs reading:
+
+| what | follows |
+|---|---|
+| accent (`colAccent`) — header dot, links, focus ring, selected rows | the agent's `accent` |
+| composer placeholder | `"Message <label>…"` |
+| header dot filled / hollow | live `ready` from `/agents` |
+| **↗** continue-in-terminal | `caps.terminal` — hidden for a bare HTTP endpoint, which has no CLI to continue in |
+| claudebar plan strip (and its 90s poll) | `caps.usage` — only agents that actually spend the Claude plan, so a local llama doesn't get a quota bar for a budget it never touches |
+| ☰ drawer, live history poll, ✚ New chat | always on — the JSONL store gives every agent real sessions |
+
+The panel reads those from `caps` and never names an agent, so a new registry entry
+picks up the right chrome with no QML change.
+
+### Kinds (one adapter each, all in the bridge)
+
+| kind | who | how the turn runs |
+|---|---|---|
+| `openclaw` | OpenClaw | ACP streaming + one-shot fallback, SQLite transcripts — the original path, untouched |
+| `openai` | LM Studio, Bionic, Jan, Ollama, llama.cpp, vLLM, OpenAI, Gemini, OpenRouter, Groq, HF | `POST {baseUrl}/chat/completions`, SSE deltas piped straight through |
+| `anthropic` | the Anthropic Messages API | `POST /messages`, `content_block_delta` frames |
+| `claude-cli` | **Claude Code on this machine** | `claude -p --output-format stream-json --include-partial-messages`, prompt on **stdin** |
+| `cli` | **Codex, opencode, Gemini CLI, Aider** | `args` / `resumeArgs` say how to invoke it, `stream` picks the line-parser |
+
+`cli` is the generalisation of `claude-cli`: these are all the same animal — a
+headless one-shot invocation that takes a prompt and streams a reply — so the
+spawn/stdin/timeout/exit machinery lives once in `runGenericCli` and each CLI
+contributes a short parser in `CLI_PARSERS`:
+
+| agent | invocation | `stream` | resumable |
+|---|---|---|---|
+| Codex CLI | `codex exec --json … -` | `codex` — `item.*` events around `thread.started` | yes, `exec resume <thread>` |
+| opencode | `opencode run --format json` | `opencode` — `part` objects carrying `sessionID` | yes, `-s <session>` |
+| Gemini CLI | `gemini -p <prompt>` | `text` — stdout *is* the reply | no |
+| Aider | `aider --message <prompt> --no-pretty …` | `text` | no |
+
+Four things that only show up once you run them:
+
+- **Most of these re-send a block with its text grown rather than sending deltas.**
+  Codex emits `item.updated` with the *whole* message so far, three times, then
+  `item.completed` with the whole thing again. Append naively and the reply renders
+  four times. Every parser funnels text through `incrementalEmitter`, which emits
+  only what is new for a given block id.
+- **They interleave plain log lines into the JSONL.** Anything that isn't a line
+  starting with `{` is skipped rather than treated as a protocol error.
+- **`text`-mode CLIs decorate a pipe** with colour, OSC hyperlinks and spinner
+  frames. `stripAnsi` removes them, carriage-return pass first so a redrawn line is
+  dropped together with the escape codes inside it. The child also gets
+  `NO_COLOR=1 TERM=dumb CI=1`.
+- **Prompts go on stdin unless the agent asks otherwise.** `{prompt}` anywhere in
+  `args` means *this CLI wants it in argv* (Aider's `--message`, Gemini's `-p`);
+  without it the prompt is written to stdin, which dodges both variadic-flag
+  swallowing and `ARG_MAX`. Nothing goes through a shell, so a prompt starting with
+  `-` or containing quotes is not a problem.
+
+A stale `cliSession` — the CLI's history pruned, its store moved — doesn't dead-end
+the chat: the resume is retried once as a fresh session and the new id recorded.
+
+Two details worth keeping about Claude Code specifically:
+
+- The Claude Code prompt goes on **stdin, never argv**. `--allowed-tools` is
+  variadic, so a trailing positional prompt is swallowed as one more tool name and
+  the CLI then dies with *"Input must be provided either through stdin or as a
+  prompt argument"*. Stdin also sidesteps `ARG_MAX`, which matters because the panel
+  folds attachment paths into the message text.
+- With `--include-partial-messages` you get both token deltas **and** a final whole
+  `assistant` message. The adapter ignores that final text when it already streamed
+  deltas, or every reply would render twice.
+
+Reasoning ("thinking") from any of them is shown on the live activity line and
+never persisted — accumulated into a sentence first, because the deltas arrive a
+word or two at a time and one-at-a-time they read as gibberish.
+
+### Sessions for agents that have no database
+
+Only OpenClaw has a transcript store. For everyone else the bridge keeps the
+conversation itself, as append-only JSONL:
+
+```
+~/.local/state/openclaw-flyout/chats/<agentId>/<slug>.jsonl       the transcript
+~/.local/state/openclaw-flyout/chats/<agentId>/<slug>.meta.json   adapter state
+```
+
+and serves it through the **same** `/sessions` and `/history` endpoints. So the
+drawer, the live poll, "✚ New chat" and session switching behave identically for
+every bot, with no agent-specific branch in the panel. Session keys are
+`<agentId>:<slug>`; OpenClaw keeps its historical `agent:main:<name>` shape.
+
+Stateless HTTP agents get the tail of that transcript replayed as context
+(`OPENCLAW_FLYOUT_CONTEXT`, default 40 messages) — without it every turn would
+arrive with no memory of the last one. Claude Code is the exception: it remembers
+the conversation itself, so the bridge stores only its session id in `.meta.json`
+and resumes with `--resume`. That is also why ↗ works there — the terminal picks up
+the very same conversation (`terminalResumeCmd`, resolved by the bridge and handed
+to the panel on `/history`).
+
+The panel remembers **one chat per agent** (`sessionsJson` in its state file), so
+switching bots and back returns you to the conversation you were having with each.
+
+### Reachability
+
+`/agents` reports whether each bot can answer *right now*: a loopback connect for
+local servers, a key check for hosted ones, a `PATH` lookup for CLIs. The picker
+polls it every 15s while open, greys out what isn't there and shows the reason in
+the bot's own terms ("nothing is listening on 127.0.0.1:1234. Start the server:
+`lms server start`"). Unreachable agents stay **selectable** on purpose: pick one,
+start its server, and the dot fills in with your chat already loaded.
+
+*Installed* is not *signed in*. Codex that has never been logged into answers a turn
+with a wall of `401` reconnect noise, so a CLI agent can name the file its login
+writes (`authFile`) and is greyed out with the actual fix — "run `codex login`" —
+until that file exists. No turn is spent finding out.
+
+### What shows up
+
+`hiddenFromPicker` draws one line: **broken is worth a row, not-yours is not.**
+Something you use that happens to be down earns a greyed row telling you how to
+start it; something you have never had is just noise.
+
+| situation | in the picker? |
+|---|---|
+| ready | yes |
+| local runtime whose port is closed (LM Studio, Jan, Ollama, llama.cpp, vLLM) | yes — greyed, with how to start it |
+| CLI installed but signed out | yes — greyed, with the login command |
+| CLI not installed at all | no |
+| hosted agent with no key | no — it's unconfigured, not broken |
+| `optional` local runtime, port closed, never chatted with | no |
+
+`"optional": true` marks the long tail of local runtimes — GPT4All, KoboldCpp, Text
+generation WebUI, LocalAI. They appear the moment their port is up, or permanently
+once you've had one conversation with them, and are otherwise invisible. The
+headline five are deliberately *not* marked, so they keep showing the "start the
+server" row they always did. Set `"optional": false` on one to pin it visible, or
+`true` on any other to tuck it away.
+
+Note that **LM Studio and Bionic share one runtime and one port** — only one of the
+two can serve `127.0.0.1:1234`, so whichever is running is the one that answers.
+(**LocalAI and llama.cpp** collide the same way on `8080`.)
+
+Both are listed because they are different bots to talk to; disable the one you
+don't use.
+
+### Configuring
+
+The built-in list needs no config file. `~/.config/openclaw-flyout/agents.json`
+(see `config/agents.json.example`) is merged over it **by id**, so you name only the
+fields you're changing — retune one, `"enabled": false` another, move `"default"`,
+or add a new OpenAI-compatible endpoint with no code change. It is re-read when it
+changes.
+
+API keys do **not** go in that file: environment variable, or
+`~/.config/openclaw-flyout/keys.json` (mode 600), keyed by agent id or env-var name.
+They never leave the bridge process — `/agents` publishes no URLs and no keys.
+
+> **Before you widen what the CLI agents may do.** `claude-code` ships read-only
+> (`Read,Glob,Grep,WebSearch,WebFetch`) and `codex` ships `--sandbox read-only`
+> because *anything local that can POST to the bridge can run a turn* — and the
+> bridge still answers any `Origin` (see §2). Give them `Edit`/`Write`/`Bash` or
+> `workspace-write`, or add hosted API keys, and that reach grows with them.
+> Close the CORS/Host hole first.
+>
+> The same reasoning is why Aider ships with `--no-auto-commits`: a chat panel
+> should not be writing git history behind your back.
+
+Scriptable, like the rest of the panel:
+
+```
+qs -c openclaw-sidebar ipc call sidebar agent lmstudio   # switch bot
+qs -c openclaw-sidebar ipc call sidebar agents           # toggle the picker
+curl -s 127.0.0.1:8787/agents | jq                       # what's available, and why not
+```
+
 ---
 
 ## File map
 
 ```
-bin/openclaw-ai-bridge.js        the bridge (Node)
+bin/openclaw-ai-bridge.js        the bridge (Node) — also the agent registry
 bin/openclaw-cli-chat.sh         ↗ CLI hand-off + reopen-on-exit
 bin/openclaw-dashboard.sh        open the Control UI with a token
+config/agents.json.example       agent-registry overrides (see §13)
+                                 (live copy: <config root>/openclaw-flyout/agents.json)
 config/title-flags.json.example  drawer title-flag schema + empty default
                                  (live copy: <config root>/openclaw-flyout/title-flags.json
                                   — ./install.sh --where prints the root)

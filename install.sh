@@ -337,6 +337,14 @@ export WAYLAND_DISPLAY="\${WAYLAND_DISPLAY:-wayland-1}"
 setsid "$TRAY_DIR/openclaw-flyout-tray" >/tmp/openclaw-tray.log 2>&1 &
 EOF
 fi
+# Agent registry (the bot picker at the top of the panel). The bridge ships with
+# the full built-in list, so this file is only ever needed for OVERRIDES — we
+# therefore install the example, never the live name, so an upgrade can't quietly
+# change which agents you're offered or clobber your tuning.
+if [[ -f "$SELF/config/agents.json.example" ]]; then
+  install -Dm644 "$SELF/config/agents.json.example" "$CFG_DIR/agents.json.example"
+fi
+
 # seed shortcuts.json from the example only if the user has none yet (never clobber)
 if [[ ! -f "$QS_DIR/shortcuts.json" && -f "$QS_DIR/shortcuts.json.example" ]]; then
   cp "$QS_DIR/shortcuts.json.example" "$QS_DIR/shortcuts.json"

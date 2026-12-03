@@ -37,6 +37,11 @@ rm -f "$XDGS_BIN_DIR/openclaw-ai-bridge.js" \
 rm -rf "$XDGS_CONFIG_HOME/quickshell/openclaw-sidebar" \
        "$XDGS_DATA_HOME/openclaw-flyout"
 rm -f "$XDGS_CONFIG_HOME/autostart/openclaw-sidebar.desktop"
+# Same rule for the agent registry: remove only the example we installed. Your own
+# agents.json / keys.json, and the other agents' transcripts under
+# $XDGS_STATE_HOME/openclaw-flyout/, are your data — they stay.
+rm -f "$XDGS_CONFIG_HOME/openclaw-flyout/agents.json.example"
+rmdir "$XDGS_CONFIG_HOME/openclaw-flyout" 2>/dev/null || true
 xdg_session_systemctl_user daemon-reload || true
 
 # Our own marked blocks, in whichever Lua files they ended up in.
