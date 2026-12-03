@@ -14,7 +14,7 @@ Two processes, one clean HTTP contract between them:
 ```
 ┌─────────────────────────┐        HTTP (127.0.0.1:8787)        ┌──────────────────────┐
 │  Quickshell panel        │  ── GET  /history/version?…  ────▶ │  openclaw-ai-bridge  │
-│  (shell.qml)             │  ── GET  /history?session=…  ────▶ │  (Node)              │
+│  shell.qml + components  │  ── GET  /history?session=…  ────▶ │  (Node)              │
 │  view + input + IPC      │  ── GET  /sessions           ────▶ │  data + turn exec    │
 │                          │  ── POST /v1/chat/completions ───▶ │                      │
 └─────────────────────────┘  ◀──  SSE stream  ────────────────  └──────────┬───────────┘
@@ -300,7 +300,7 @@ left of it). The two right-hand corners are drawn as concave "scallop" fillets w
 a `Canvas` + `destination-out` arc, so the desktop *beside* the panel appears to
 have rounded corners. Header/footer strips and the scallop fillets are **fully
 opaque black** on purpose — at the body's ~80% alpha the desktop behind bled through
-as grey lines/curves. If you change `gaps_out`, match `edgeGap` in `shell.qml`.
+as grey lines/curves. If you change `gaps_out`, match `Config.edgeGap`.
 
 ## 10. The keyboard claim — the "typing in the flyout opened the app launcher" fix
 
@@ -440,6 +440,52 @@ and the bridge-restart case).
 
 ---
 
+## 13. The duplicated session rule — the "a real chat vanished from the drawer" fix
+
+Both ends of this app decided what counts as a real conversation, and they stopped
+agreeing. The bridge had `isChatSession()`; the panel had its own `isChatKey()`.
+Same intent, two implementations, no test on either — and by the time anyone looked,
+the QML copy was missing three of the bridge's rules:
+
+| rule | bridge | panel (before) |
+|---|---|---|
+| `:subagent:` is machine-generated | yes | **missing** |
+| `empty` matches as a whole word | `\bempty\b` | `empty`, anywhere |
+| `flyout-<digits>` is a throwaway | yes | **missing** |
+
+So the panel disagreed with the server about keys it meets every day. `empty` unanchored
+rejects `emptiness`; `test` unanchored rejects `latest-notes` and `protest-draft`. A chat
+with any of those names was in the drawer (the bridge kept it) but could not be reopened
+after a relaunch (the panel refused to restore it), which reads as the flyout losing a
+conversation.
+
+The fix is not to re-sync the copies — it is to stop having two:
+
+- **One implementation of "is this a chat?"** `isChatSession()` in the bridge, applied by
+  `/sessions` before the panel ever sees a key. The panel does not second-guess it.
+- **The panel keeps only the structural question** it has to answer before `/sessions`
+  has replied — "is this key worth reopening on?", about a key read off disk at startup.
+  That is `Bridge.qml isRestorableSession()`: five tokens
+  (`:cron:|:run:|:hook:|:node:|:subagent:`), no heuristics, nothing to get wrong. The
+  bridge's half of that same literal is `isInternalSessionKey()`, extracted so there is a
+  named thing to compare against.
+- **The remaining duplication is pinned, not trusted.** `test/bridge.test.js` reads
+  `Bridge.qml`, pulls the regex literal out and fails if it no longer matches
+  `isInternalSessionKey` — naming the other file in the message. The same trick pins the
+  send argv (§12) in `test/send-at-most-once.test.js`. A pin is what makes a deliberate
+  copy acceptable; without one it is just drift that has not happened yet.
+
+`test/bridge.test.js` also covers the bridge functions that had no tests at all and are the
+ones the panel's rendering depends on: `cleanContent`, `isPureMachinery`, `parseTranscript`,
+`isChatSession`, `lastUserMessage` — including the three cases above as named regressions.
+
+`.github/workflows/check.yml` runs `make check` on every push and PR. CI cannot run
+`make qml` (quickshell is not packaged for Ubuntu runners, and `tools/qml-load-check.sh`
+skips itself when `qs` is absent rather than failing), so **run `make check` locally before
+pushing panel changes** — CI will not catch a broken component for you.
+
+---
+
 ## File map
 
 ```
@@ -451,13 +497,24 @@ config/title-flags.json.example  drawer title-flag schema + empty default
                                   — ./install.sh --where prints the root)
 systemd/openclaw-ai-bridge.service  user service template; install.sh renders it
                                  and pins OPENCLAW_FLYOUT_CONFIG_DIR
-quickshell/openclaw-sidebar/
-  shell.qml                      the panel
+quickshell/openclaw-sidebar/        the panel — see "Panel components" below
+  shell.qml                      PanelWindow, IPC, keyboard claim; wires the rest
+  Theme.qml / Config.qml         singletons: colours+metrics / paths+tunables
+  Bridge.qml                     all bridge I/O: send queue, SSE, polls, sessions
+  PanelBody.qml                  the column: Header / MessageList / InputBar
+  Header.qml MessageList.qml     title row / transcript
+  InputBar.qml UsageStrip.qml    composer+send / usage + limits readout
+  SessionsDrawer.qml             recent-chats drawer
+  LauncherBar.qml PrefsOverlay.qml  shortcut strip / preferences sheet
+  _LoadCheck.qml                 instantiates every component once (make qml only)
   icons/                         launcher icons
   shortcuts.json.example         starter launcher set (copied to shortcuts.json on install)
 install.sh / uninstall.sh        per-user deploy / remove
-Makefile                         thin wrapper: make install / uninstall / check
+Makefile                         thin wrapper: make install / uninstall / check / test / qml
+tools/qml-load-check.sh          offscreen component instantiation (make qml)
+.github/workflows/check.yml      CI: make check on push + PR
 test/                            unit tests (node --test), run by make check
+  bridge.test.js                 the bridge's pure functions, and the QML/bridge pins (§13)
   elicitation.test.js            structured-question handling (§11)
   send-at-most-once.test.js      the chat send's delivery count (§12)
   title-flags.test.js            drawer title flags, and that no token is in the repo
@@ -465,9 +522,30 @@ test/                            unit tests (node --test), run by make check
   poll-protocol.check.js         the history poll's request shape (§4)
 ```
 
+### Panel components
+
+`shell.qml` was one 1 649-line file holding the window, every widget and every bridge call.
+It is now a 150-line shell, and the parts below are ordinary QML files next to it. Quickshell
+resolves same-directory components by filename with no import path, and `install.sh` copies
+the directory wholesale, so **adding a component needs no change to either**.
+
+Two of them are singletons (`pragma Singleton` + `qmldir`-less `Theme`/`Config` resolution):
+
+- **`Theme.qml`** — colours, radii, font sizes. The only place a literal colour belongs; this
+  is what the KDE/Plasma port swaps.
+- **`Config.qml`** — the bridge URL, poll intervals, paths, the terminal for the ↗ hand-off.
+
+**`Bridge.qml`** is the one that matters for testing. Every `curl`, every `Process`, the send
+queue, SSE parsing, the history/usage/session polls and the session-key rules live there and
+nowhere else — so a widget cannot reach the bridge except through it, and the rules it
+duplicates from `openclaw-ai-bridge.js` are pinned by tests rather than trusted (§13).
+
+Verify a component change with `make qml`, which instantiates every one of them offscreen and
+fails on any warning. `qmllint` cannot: it does not resolve the Quickshell imports.
+
 ### Installing over a drifted deployment
 
-`install.sh` overwrites the bridge and `shell.qml` in place, and those are exactly the two
+`install.sh` overwrites the bridge and every panel `*.qml` in place, and those are exactly the
 files you end up hand-editing while debugging. That cost real work once — an install on
 30 Sep 2026 dropped five weeks of uncommitted live-only bridge fixes (the two described in
 §11 and in *Retry budgets* above), recoverable only because a hand-made backup happened to
