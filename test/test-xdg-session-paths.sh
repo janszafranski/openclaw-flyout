@@ -121,11 +121,20 @@ echo
 # the user manager's unit path is fixed at login, the session's config root is
 # not. On Jan's machine they genuinely differ, and that difference is the
 # whole reason this is split.
+#
+# Independence has to be asserted by MOVING the config root, not by comparing
+# the two defaults. On a plain home with no separate session config root — a CI
+# runner, a fresh account — the defaults legitimately coincide at ~/.config, and
+# comparing them there fails a library that is behaving correctly. What must
+# never happen is the unit path *following* the config root, and that is a
+# question the ambient environment cannot answer.
 echo "config root and systemd unit directory are independent:"
 units="$(resolve XDGS_SYSTEMD_USER_DIR)"
-config="$(resolve XDGS_CONFIG_HOME)"
-check_ne "the unit directory is not just <config root>/systemd/user" \
-    "$config/systemd/user" "$units"
+moved="$(resolve XDGS_SYSTEMD_USER_DIR XDG_SESSION_PATHS_XDG_CONFIG_HOME=/tmp/ref/config)"
+check_ne "the unit directory is not derived from the config root" \
+    "/tmp/ref/config/systemd/user" "$moved"
+check_eq "moving the config root leaves the unit directory where login put it" \
+    "$units" "$moved"
 case "$units" in
     */systemd/user) ok "the unit directory is a systemd user directory ($units)" ;;
     *) bad "the unit directory looks like a systemd user directory" "got '$units'" ;;
