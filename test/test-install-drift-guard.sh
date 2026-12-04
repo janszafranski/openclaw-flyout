@@ -34,6 +34,16 @@ check()    { # check <name> <condition result: 0 pass> <detail>
     if [ "$2" -eq 0 ]; then ok "$1"; else bad "$1" "$3"; fi
 }
 
+# Search captured output WITHOUT a pipeline. `... | grep -q needle` is a trap
+# under `set -o pipefail`: grep exits at the first match and closes the pipe,
+# the writer is killed by SIGPIPE, and pipefail reports that 141 as the status
+# of the whole pipeline — so a line that IS present reads as absent whenever
+# grep wins the race. It is load-dependent, so it shows up as a payload or two
+# going randomly "unreported" on a busy machine and never on an idle one.
+contains() { # contains <haystack> <needle>
+    case "$1" in *"$2"*) return 0 ;; *) return 1 ;; esac
+}
+
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/drift-guard-test.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -106,7 +116,7 @@ check "refuses to install over them" "$([ "$rc" -ne 0 ]; echo $?)" \
 unreported=()
 clobbered=()
 for f in "${PAYLOADS[@]}"; do
-    printf '%s\n' "$out" | grep -qF "$CLEAN/${f#./}" || unreported+=("$f")
+    contains "$out" "$CLEAN/${f#./}" || unreported+=("$f")
     grep -qF 'local hand-edit the repo does not have' "$CLEAN/${f#./}" || clobbered+=("$f")
     [ -e "$CLEAN/${f#./}".local-* ] || true
 done
@@ -190,7 +200,7 @@ BROKEN_ROOT="$WORK/broken"
 out="$(install_into "$BROKEN_ROOT" "$BROKEN")"; rc=$?
 check "fails" "$([ "$rc" -ne 0 ]; echo $?)" "exit was 0 — an unpinned unit was installed"
 check "saying the pin could not be inserted" \
-    "$(printf '%s\n' "$out" | grep -q 'could not pin OPENCLAW_FLYOUT_CONFIG_DIR'; echo $?)" \
+    "$(contains "$out" 'could not pin OPENCLAW_FLYOUT_CONFIG_DIR'; echo $?)" \
     "it failed for some other reason: $out"
 check_eq "and installs nothing at all" "" "$(installed_payloads "$BROKEN_ROOT")"
 echo
