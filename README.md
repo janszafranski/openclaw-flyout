@@ -58,7 +58,8 @@ systemd unit's `Environment=` lines). Common ones:
 |----------|---------|---------|
 | `OPENCLAW_BRIDGE_PORT` | `8787` | HTTP port the panel talks to. |
 | `OPENCLAW_BRIDGE_SESSION` | `agent:main:ai-flyout` | Default session the flyout drives. |
-| `OPENCLAW_BRIDGE_TIMEOUT` | `600` | Per-turn timeout (seconds). |
+| `OPENCLAW_BRIDGE_TIMEOUT` | `1800` | Per-turn timeout (seconds). The bridge's own fallback is `600`; the shipped unit sets `1800`. |
+| `OPENCLAW_BRIDGE_RETRIES` | `2` | Transient-failure retry attempts. Fallback is `8`; the shipped unit sets `2`. See [DOCUMENTATION.md](DOCUMENTATION.md#retry-budgets). |
 | `OPENCLAW_BRIDGE_STREAM` | `1` | `0` disables ACP streaming (one-shot only). |
 | `OPENCLAW_BRIDGE_ACP_APPROVE` | `1` | `0` denies tool-permission prompts instead of auto-approving. |
 | `OPENCLAW_BRIDGE_AUTOSTART_GATEWAY` | `1` | `0` won't try to start the gateway when it's down. |

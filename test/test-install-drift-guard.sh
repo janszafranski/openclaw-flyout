@@ -123,13 +123,23 @@ echo
 echo "a hand-edited bridge unit (the JAN-181 case):"
 UNIT="$WORK/unit"
 mkdir -p "$UNIT/units"
-sed 's/^Environment=OPENCLAW_BRIDGE_TIMEOUT=.*/Environment=OPENCLAW_BRIDGE_TIMEOUT=1800/' \
+# The real edit was 600 -> 1800, and 1800 is now the committed value, so a
+# fixture hardcoding it would hand-edit the file to exactly what the repo says
+# and quietly assert nothing. Take the value from the repo and change it, and
+# fail loudly if that ever stops producing a difference.
+REPO_TIMEOUT="$(sed -n 's/^Environment=OPENCLAW_BRIDGE_TIMEOUT=//p' \
+    "$SELF/systemd/openclaw-ai-bridge.service")"
+LOCAL_TIMEOUT=$((REPO_TIMEOUT + 600))
+check "the fixture edit differs from the committed value" \
+    "$([ "$LOCAL_TIMEOUT" != "$REPO_TIMEOUT" ] && [ -n "$REPO_TIMEOUT" ]; echo $?)" \
+    "no OPENCLAW_BRIDGE_TIMEOUT in the template, so this test edits nothing"
+sed "s/^Environment=OPENCLAW_BRIDGE_TIMEOUT=.*/Environment=OPENCLAW_BRIDGE_TIMEOUT=$LOCAL_TIMEOUT/" \
     "$SELF/systemd/openclaw-ai-bridge.service" > "$UNIT/units/openclaw-ai-bridge.service"
 touch -d "@$(( $(date +%s) + 3600 ))" "$UNIT/units/openclaw-ai-bridge.service"
 out="$(install_into "$UNIT")"; rc=$?
 check "refuses" "$([ "$rc" -ne 0 ]; echo $?)" "exit was 0 — the live-only value was reverted"
 check_eq "keeps the hand-edited value" \
-    "Environment=OPENCLAW_BRIDGE_TIMEOUT=1800" \
+    "Environment=OPENCLAW_BRIDGE_TIMEOUT=$LOCAL_TIMEOUT" \
     "$(grep '^Environment=OPENCLAW_BRIDGE_TIMEOUT=' "$UNIT/units/openclaw-ai-bridge.service")"
 check_eq "keeps exactly one copy of it" 1 "$(find "$UNIT/units" -name '*.local-*' | wc -l)"
 # No half-install: the refusal has to come before the first write, or the next
