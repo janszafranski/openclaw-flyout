@@ -18,7 +18,13 @@ ExecStart=/usr/bin/node %h/.local/bin/openclaw-ai-bridge.js
 Restart=on-failure
 RestartSec=3
 Environment=OPENCLAW_BRIDGE_PORT=8787
-Environment=OPENCLAW_BRIDGE_TIMEOUT=600
+# Both of the next two override a built-in default in bin/openclaw-ai-bridge.js,
+# and both ran live for weeks before this template knew about them (JAN-181).
+# Timeout: raised to 1800 on the installed unit on 14 Nov 2026; built-in is 600.
+Environment=OPENCLAW_BRIDGE_TIMEOUT=1800
+# Transient-retry budget: 2 attempts, from a local
+# openclaw-ai-bridge.service.d/retries.conf dating to 30 Aug 2026; built-in is 8.
+Environment=OPENCLAW_BRIDGE_RETRIES=2
 
 [Install]
 WantedBy=default.target

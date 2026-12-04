@@ -66,9 +66,12 @@ things go wrong:
 | any other transient — gateway restart, failover, `ECONNREFUSED`, OOM kill | `8 x 2s` = 16s | A genuine blip that either clears in seconds or is not going to. Waiting 5 minutes on one helps nobody. |
 
 Both are env-overridable (`OPENCLAW_BRIDGE_CLAIM_RETRIES` / `_CLAIM_DELAY_MS`,
-`OPENCLAW_BRIDGE_RETRIES` / `_RETRY_DELAY_MS`). Exhausting the claim budget means the
-session is genuinely stuck rather than busy, so that message says so and points at
-`systemctl --user restart openclaw-gateway` instead of suggesting a resend.
+`OPENCLAW_BRIDGE_RETRIES` / `_RETRY_DELAY_MS`), and the shipped unit does override the
+transient one: `systemd/openclaw-ai-bridge.service` sets `OPENCLAW_BRIDGE_RETRIES=2`, so
+an installed bridge retries a transient on `2 x 2s` = 4s, not the built-in `8 x 2s`.
+Exhausting the claim budget means the session is genuinely stuck rather than busy, so
+that message says so and points at `systemctl --user restart openclaw-gateway` instead
+of suggesting a resend.
 
 ### `GET /sessions`
 Returns real, user-facing chats (newest first) for the recent-chats drawer.
